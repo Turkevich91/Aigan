@@ -216,29 +216,29 @@ class ChatModelUITests(unittest.IsolatedAsyncioTestCase):
         await self.click("Моделі медіаінструментів")
         await self.click("Аудіо YouTube")
         qualified.assert_not_called()
-        self.assertNotIn("Spark / Qwen · локально", [b.text for row in self.panel.reply_markup.inline_keyboard for b in row])
+        self.assertNotIn("Spark · локально", [b.text for row in self.panel.reply_markup.inline_keyboard for b in row])
         await self.click("Назад")
         await self.click("Фото для пам’яті")
-        stale = self.button("Spark / Qwen · локально")
+        stale = self.button("Spark · локально")
         qualified.return_value = False
         await self.click(data=stale)
         self.assertEqual((None, 0), self.store.media_selection(-1001, "photo"))
         qualified.return_value = True
         await self.click("Оновити")
-        await self.click("Spark / Qwen · локально")
+        await self.click("Spark · локально")
         self.assertEqual(("spark-qwen", 1), self.store.media_selection(-1001, "photo"))
         self.assertEqual((None, 0), self.store.media_selection(-2002, "photo"))
         self.assertEqual((None, 0), self.store.media_selection(-1001, "video"))
         await self.click("Назад")
         await self.click("Відео Telegram")
         self.assertIn("OpenAI", self.panel.text)
-        await self.click("Spark / Qwen · локально")
+        await self.click("Spark · локально")
         self.assertEqual(("spark-qwen", 1), self.store.media_selection(-1001, "video"))
         await self.click("Назад")
         await self.click("Відео за посиланням")
         self.assertIn("gpt-6.1-terra", self.panel.text)
         self.assertIn("вебчитання", self.panel.text)
-        await self.click("Spark / Qwen · локально")
+        await self.click("Spark · локально")
         self.assertEqual(("spark-qwen", 1), self.store.media_selection(-1001, "public_video"))
 
     async def test_media_menu_independent_persistent_models_and_ownership(self):
@@ -319,7 +319,7 @@ class ChatModelUITests(unittest.IsolatedAsyncioTestCase):
         await self.click("Моделі медіаінструментів", actor=55)
         await self.click("Відео Telegram", actor=55)
         labels = [b.text for row in self.panel.reply_markup.inline_keyboard for b in row]
-        self.assertFalse(any("astra" in name or "transcribe" in name or "Qwen" in name for name in labels))
+        self.assertFalse(any("astra" in name or "transcribe" in name or "Spark" in name for name in labels))
         await self.click("gpt-6-luna", actor=55)
         self.assertEqual("gpt-6-luna", self.store.media_selection(-1001, "video")[0])
 
@@ -397,7 +397,7 @@ class ChatModelUITests(unittest.IsolatedAsyncioTestCase):
         await self.click("Оновити")
         self.assertIn("Зараз немає доступних моделей", self.panel.text)
         self.assertTrue(self.button("Скинути до типових"))
-        self.assertTrue(self.button("Spark / Qwen · недоступний"))
+        self.assertTrue(self.button("Spark · недоступний"))
         await self.command(user_id=77)
         labels = [b.text for row in self.panel.reply_markup.inline_keyboard for b in row]
         self.assertNotIn("Astra/low · 15 хв", labels)
@@ -421,16 +421,106 @@ class ChatModelUITests(unittest.IsolatedAsyncioTestCase):
         await self.command("/select_model qwen 15m")
         self.assertFalse(self.profile().overridden)
         await self.command()
-        query = await self.click("Spark / Qwen · недоступний")
+        query = await self.click("Spark · недоступний")
         self.assertTrue(query.answer.await_args.kwargs["show_alert"])
         self.ui.spark_available = lambda: True
         await self.command()
-        await self.click("Spark / Qwen · локально, безплатно")
+        await self.click("Spark · локально, безплатно")
         await self.click("Назад")
-        await self.click("Spark / Qwen · локально, безплатно")
+        await self.click("Spark · локально, безплатно")
         await self.click("15 хв")
         await self.click("Застосувати")
         self.assertEqual(("spark-qwen", "auto"), (self.profile().model, self.profile().reasoning_effort))
+
+    async def test_saved_local_selection_without_configured_provider_can_open_model_menu(self):
+        self.ui = ChatModelUI(
+            self.store, defaults=lambda: ("gpt-6.1-terra", "low"), is_admin=lambda _: True,
+            chat_allowed=lambda *_: True, effective_spark_model=None, spark_tools_status=None,
+        )
+        self.store.apply(-1001, "spark-qwen", "auto", None, role="owner")
+        await self.command()
+        self.assertIn("Зараз: Spark (недоступний)", self.panel.text)
+        self.assertTrue(self.button("Spark · недоступний"))
+        self.assertNotIn("Виклик інструментів", self.panel.text)
+
+    async def test_panel_reports_only_known_tool_evidence_for_the_selected_model(self):
+        self.ui.get_spark_models = AsyncMock(return_value=("local-A", "local-B"))
+        self.ui.effective_spark_model = lambda key: key.removeprefix("spark:")
+        self.ui.spark_tools_status = {"spark:local-A": True, "spark:local-B": False}.get
+        await self.command()
+        self.assertNotIn("Виклик інструментів", self.panel.text)
+        for raw_id, result in [("local-A", "перевірено"), ("local-B", "перевірка не пройшла")]:
+            await self.click("Spark · " + raw_id)
+            self.assertIn("Виклик інструментів · " + result, self.panel.text)
+            await self.click("Назад")
+
+    async def test_local_single_then_multiple_preserves_exact_id_and_checks_stale_choice(self):
+        ids = ["Vendor/Tiny-A"]
+        self.ui.get_spark_models = AsyncMock(side_effect=lambda: tuple(ids))
+        self.ui.effective_spark_model = lambda key: (ids[0] if len(ids) == 1 else
+                                                     next((i for i in ids if key == "spark:" + i), None))
+        await self.command()
+        await self.click("Spark · Vendor/Tiny-A")
+        await self.click("Постійно")
+        await self.click("Застосувати")
+        self.assertEqual(self.profile().model, "spark:Vendor/Tiny-A")
+        ids.append("Vendor/Model-B")
+        await self.command()
+        self.assertIn("Зараз: Spark · Vendor/Tiny-A", self.panel.text)
+        await self.click("Spark · Vendor/Model-B")
+        await self.click("15 хв")
+        ids.remove("Vendor/Model-B")
+        denied = await self.click("Застосувати")
+        self.assertTrue(denied.answer.await_args.kwargs["show_alert"])
+        self.assertEqual(self.profile().model, "spark:Vendor/Tiny-A")
+        ids[:] = ["replacement"]
+        await self.command()
+        self.assertIn("Зараз: Spark · replacement", self.panel.text)
+        self.assertEqual(self.profile(-1002).model, "gpt-6.1-terra")
+
+    async def test_local_choices_with_similar_long_ids_and_legacy_profile(self):
+        ids = tuple("X" * 34 + mid + "&" * 36 for mid in ("one", "two"))
+        self.ui.get_spark_models = AsyncMock(return_value=ids)
+        self.ui.effective_spark_model = lambda key: ids[0] if key == "spark-qwen" else key.removeprefix("spark:")
+        self.store.apply(-1001, "spark-qwen", "auto", None, role="owner")
+        await self.command()
+        self.assertIn(html.escape(ids[0]), self.sent[-1][0])
+        choices = [b for row in self.panel.reply_markup.inline_keyboard for b in row if "Spark · " in b.text]
+        self.assertEqual(len(choices), 2)
+        self.assertNotEqual(choices[0].text.lstrip("✓ "), choices[1].text)
+        self.assertTrue(choices[0].text.startswith("✓"))
+        await self.click(data=choices[1].callback_data)
+        await self.click("15 хв")
+        await self.click("Застосувати")
+        self.assertEqual("spark:" + ids[1], self.profile().model)
+
+    async def test_local_pages_case_sensitive_commands_and_qualified_media(self):
+        ids = tuple(f"Other/Model-{i}" for i in range(16))
+        self.ui.get_spark_models = AsyncMock(return_value=ids)
+        self.ui.effective_spark_model = lambda selection: next(
+            (i for i in ids if selection == "spark:" + i), None)
+        self.ui.spark_model_has_vision = lambda raw: raw == ids[-1]
+        await self.command()
+        await self.click("Наступні →")
+        cb = self.button("Spark · " + ids[-1])
+        self.assertLessEqual(len(cb.encode()), 64)
+        await self.click(data=cb)
+        await self.click("15 хв")
+        await self.click("Застосувати")
+        self.assertEqual("spark:" + ids[-1], self.profile().model)
+        await self.command("/select_model spark:Other/Model-0 persistent")
+        self.assertEqual("spark:" + ids[0], self.profile().model)
+        await self.command("/select_model spark:other/model-1 persistent")
+        self.assertEqual("spark:" + ids[0], self.profile().model)
+        await self.command()
+        await self.click("Моделі медіаінструментів")
+        await self.click("Фото для пам’яті")
+        choices = [b.text for row in self.panel.reply_markup.inline_keyboard for b in row]
+        self.assertIn("Spark · " + ids[-1], choices)
+        self.assertNotIn("Spark · " + ids[0], choices)
+        await self.click("Spark · " + ids[-1])
+        self.assertEqual(("spark:" + ids[-1], 1), self.store.media_selection(-1001, "photo"))
+        self.assertEqual((None, 0), self.store.media_selection(-1002, "photo"))
 
     async def test_select_command_defaults_to_fifteen_minutes_and_deletes_after_success(self):
         msg = await self.command("/select_model astra-low")

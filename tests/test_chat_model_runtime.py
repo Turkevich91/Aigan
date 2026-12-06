@@ -106,6 +106,33 @@ class ChatModelRuntimeTests(unittest.IsolatedAsyncioTestCase):
             cloud.assert_not_called()
             async_cloud.assert_not_called()
 
+    async def test_pinned_local_model_uses_its_provider_for_agents_and_plain(self):
+        selected = "spark:Vendor/Chat-V2"
+        self.store.apply(-1001, selected, "auto", 900)
+        provider = Mock()
+        provider.plain_completion.return_value = SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="local"))], usage=None)
+        with main.chat_model_scope(-1001), patch.object(main, "SPARK_ANSWER", provider), \
+                patch.object(main, "OpenAI", side_effect=AssertionError("unexpected cloud call")):
+            config = main.build_agents_run_config(model_name=selected)
+            self.assertTrue(config.tracing_disabled)
+            self.assertIs(config.model, provider.agents_model.return_value)
+            self.assertEqual(provider.agents_model.call_args.args, (selected,))
+            self.assertEqual(main.run_plain_model_sync("Synthetic calculation"), "local")
+            self.assertEqual(provider.plain_completion.call_args.args[-1], selected)
+
+    async def test_primary_photo_requires_verified_native_input_for_this_selection(self):
+        selected = "spark:Vendor/Text-Only"
+        self.store.apply(-1001, selected, "auto", 900)
+        message = FakeMessage("Describe the picture")
+        with main.chat_model_scope(-1001), patch.object(main.SPARK_MEDIA_VISION, "native_available",
+                new=AsyncMock(return_value=False)) as vision, patch.object(main, "extract_image_data_urls",
+                new=AsyncMock()) as load_photo:
+            await main._handle_image_prompt_generation(message, message.text, [message], [], message.text)
+        vision.assert_awaited_once_with(selected)
+        load_photo.assert_not_awaited()
+        self.assertIn("/model", message.last_reply)
+
     async def test_chat_media_selection_reaches_only_its_provider_role(self):
         with patch.object(main, "CHAT_MODEL_SETTINGS", None):
             for settings in (main.photo_summary_settings, main.video_answer_settings):

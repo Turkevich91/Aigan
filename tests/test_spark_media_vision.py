@@ -12,7 +12,7 @@ from PIL import Image
 from spark_media_vision import SparkMediaVision, _IMAGE_POSITION, _inline_photo
 
 
-def response(text, *, actual="local-model", finish="stop"):
+def response(text, *, actual="qwen3.6-fixture", finish="stop"):
     return SimpleNamespace(model=actual, choices=[SimpleNamespace(
         finish_reason=finish, message=SimpleNamespace(content=text))], usage=None)
 
@@ -26,7 +26,9 @@ def image_url(format="PNG"):
 class SparkPhotoTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.create = AsyncMock()
-        provider = Mock(model="local-model")
+        provider = Mock()
+        provider.resolve = AsyncMock(return_value="qwen3.6-fixture")
+        provider.cached_model.return_value = "qwen3.6-fixture"
         provider.async_client.return_value.chat.completions.create = self.create
         self.vision = SparkMediaVision(provider)
         self.enterContext(patch("spark_media_vision.secrets.randbelow", return_value=234567))
@@ -50,11 +52,30 @@ class SparkPhotoTests(unittest.IsolatedAsyncioTestCase):
             await self.vision.summarize(image_url())
         self.assertEqual(2, self.create.await_count)
         self.create.side_effect = [response("334567"), response("wrong provider", actual="other")]
-        with patch("spark_media_vision.monotonic", return_value=self.vision._refresh_at + 1):
+        with patch("spark_media_vision.monotonic", return_value=self.vision._qualifications["qwen3.6-fixture"][1] + 1):
             self.assertTrue(await self.vision.available())
             with self.assertRaisesRegex(ValueError, "incomplete"):
                 await self.vision.summarize(image_url())
         self.assertEqual(2, len(self.create.await_args.kwargs["messages"][0]["content"]))
+
+    async def test_change_requalifies_new_model_and_negotiates_fast_only_on_native_limit(self):
+        self.create.side_effect = [response("NONE"), response("334567")]
+        self.assertTrue(await self.vision.available())
+        self.vision.provider.resolve.return_value = "Vendor/New:V2"
+        self.vision.provider.cached_model.return_value = "Vendor/New:V2"
+        self.create.side_effect = [response("", actual="Vendor/New:V2", finish="length"),
+                                   response("334567", actual="Vendor/New:V2"), response("result", actual="Vendor/New:V2")]
+        self.assertTrue(await self.vision.native_available("spark:Vendor/New:V2"))
+        options = await self.vision.native_options("spark:Vendor/New:V2")
+        self.assertEqual({"reasoning_effort": "none"}, options)
+        self.assertIsNone(await self.vision.native_options("spark:old-ID"))
+        await self.vision.summarize(image_url(), selection="spark:Vendor/New:V2")
+        cold, fast, photo = [call.kwargs for call in self.create.await_args_list[-3:]]
+        self.assertNotIn("reasoning_effort", cold)
+        self.assertEqual(["none", "none"], [fast["reasoning_effort"], photo["reasoning_effort"]])
+        for call in (cold, fast, photo):
+            self.assertEqual(2, len(call["messages"][0]["content"]))
+            self.assertEqual("Vendor/New:V2", call["model"])
 
     async def test_invalid_external_mislabeled_and_animated_input_never_reach_network(self):
         with self.assertRaises(ValueError):
@@ -92,7 +113,7 @@ class SparkPhotoTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.vision.menu_available())
         self.assertEqual(1, self.create.await_count)
         await asyncio.wait_for(self.vision.close(), timeout=1)
-        self.assertIsNone(self.vision._background)
+        self.assertEqual({}, self.vision._background)
 
     async def test_video_uses_one_image_with_ordered_tiles_and_rejects_reserved_request_or_speech(self):
         self.create.side_effect = [response("NONE"), response("334567"), response("Result")]
