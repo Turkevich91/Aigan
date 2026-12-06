@@ -261,11 +261,12 @@ class TelegramVideoTests(unittest.IsolatedAsyncioTestCase):
                     shutil.copyfile(source, custom_path)
             remote = Remote()
             attachment = SimpleNamespace(file_size=source.stat().st_size, get_file=AsyncMock(return_value=remote))
-            for mode in ("both", "frames", "speech"):
+            for mode, transcript in (("both", "synthetic speech"), ("both", ""), ("frames", ""), ("speech", "dialogue")):
                 adapter = FfmpegMediaFrameAdapter(limits=MediaFrameLimits(selected_frame_count=2))
-                answer, stt = AsyncMock(return_value="answer"), AsyncMock(return_value="synthetic speech")
+                answer, stt = AsyncMock(return_value="answer"), AsyncMock(return_value=transcript)
                 self.assertEqual(await inspect_clip(attachment, request="describe", mode=mode, adapter=adapter,
                     max_bytes=20_000_000, max_duration=90, ffmpeg="ffmpeg", answer=answer, transcribe=stt), "answer")
+                self.assertEqual(answer.await_args.kwargs["combined_evidence"], mode == "both" and bool(transcript))
                 content = answer.await_args.args[0]
                 images = [item for item in content if item["type"] == "input_image"]
                 if mode == "speech":
@@ -283,5 +284,5 @@ class TelegramVideoTests(unittest.IsolatedAsyncioTestCase):
                     stt.assert_not_awaited()
                 else:
                     stt.assert_awaited_once()
-                    self.assertEqual(evidence["speech_evidence"], "synthetic speech")
+                    self.assertEqual(evidence["speech_evidence"], transcript or "No spoken words were recognized.")
                 self.assertFalse(remote.downloaded.exists())

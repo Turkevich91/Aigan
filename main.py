@@ -142,8 +142,8 @@ from media_acquisition import (
 )
 from media_frames import FfmpegMediaFrameAdapter, MediaFrameAdapter, MediaFrameLimits, NullMediaFrameAdapter, SPARSE_FRAME_MAX_SECONDS
 from telegram_video import (
-    VIDEO_ANSWER_INSTRUCTIONS, VIDEO_INTENT_FORMAT, VIDEO_INTENT_INSTRUCTIONS, TIKTOK_INTENT_INSTRUCTIONS,
-    TIKTOK_SPEECH_SCOPE_INSTRUCTIONS, VideoUnavailable, inspect_clip,
+    VIDEO_ANSWER_INSTRUCTIONS, VIDEO_INTENT_FORMAT, VIDEO_INTENT_INSTRUCTIONS, TIKTOK_ANSWER_INSTRUCTIONS,
+    TIKTOK_INTENT_INSTRUCTIONS, TIKTOK_SPEECH_SCOPE_INSTRUCTIONS, VideoUnavailable, inspect_clip,
     inspect_local_clip, TELEGRAM_VIDEO_MAX_BYTES, SPEECH_SCOPE_INSTRUCTIONS, SPEECH_SCOPE_FORMAT, confirmed_speech_scope,
 )
 from youtube_media_request import (
@@ -15239,8 +15239,9 @@ async def respond_to_video_request(message, prompt, attachment, settings) -> boo
                     raise ValueError("empty_video_response")
                 return text
 
-            async def answer(content):
-                return await respond(VIDEO_ANSWER_INSTRUCTIONS, [{"role": "user", "content": content}])
+            async def answer(content, *, combined_evidence):
+                instructions = TIKTOK_ANSWER_INSTRUCTIONS if tiktok and combined_evidence else VIDEO_ANSWER_INSTRUCTIONS
+                return await respond(instructions, [{"role": "user", "content": content}])
 
             async def transcribe(stream):
                 if linked:
