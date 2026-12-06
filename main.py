@@ -15239,8 +15239,8 @@ async def respond_to_video_request(message, prompt, attachment, settings) -> boo
                     raise ValueError("empty_video_response")
                 return text
 
-            async def answer(content):
-                instructions = TIKTOK_ANSWER_INSTRUCTIONS if tiktok else VIDEO_ANSWER_INSTRUCTIONS
+            async def answer(content, *, combined_evidence):
+                instructions = TIKTOK_ANSWER_INSTRUCTIONS if tiktok and combined_evidence else VIDEO_ANSWER_INSTRUCTIONS
                 return await respond(instructions, [{"role": "user", "content": content}])
 
             async def transcribe(stream):

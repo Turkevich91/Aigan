@@ -279,9 +279,11 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(instructions, main.TIKTOK_SPEECH_SCOPE_INSTRUCTIONS)
                         answer = json.dumps({"source": source, "evidence": quote})
                     else:
-                        self.assertEqual(instructions, main.TIKTOK_ANSWER_INSTRUCTIONS)
                         content = model_input[0]["content"]
                         has_images = any(part["type"] == "input_image" for part in content)
+                        expected_instructions = (main.TIKTOK_ANSWER_INSTRUCTIONS if expected_cloud and has_images
+                                                 else main.VIDEO_ANSWER_INSTRUCTIONS)
+                        self.assertEqual(instructions, expected_instructions)
                         if expected_cloud:
                             self.assertEqual(has_images, decision != "speech")
                             self.assertEqual(json.loads(content[0]["text"])["speech_evidence"], "The spoken line.")
