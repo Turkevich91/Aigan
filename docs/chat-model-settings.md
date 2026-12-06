@@ -13,7 +13,7 @@ or a configured local text model.
 - `/settings` opens the compact settings for the current chat. Its first row shows the reply length.
 - `/model` opens the model panel directly.
 - `/select_model astra-low 15m` selects Astra with low reasoning for 15 minutes.
-- `/select_model qwen 15m` selects local text generation (`spark` is an alias).
+- `/select_model spark 15m` selects local text generation (legacy alias `qwen`).
 - `/select_model sol-medium persistent` keeps Sol/medium in this chat until another selection.
 - `/select_model reset` or `default` restores the owner's persistent profile, or the deployment default if there is no owner profile. A member reset uses Sol/medium if that deployment default exceeds their permission or falls outside the catalog. When the owner resets, the chat returns to the deployment default.
 - The panel provides model, supported reasoning, duration, Apply and Reset.
@@ -32,7 +32,7 @@ commands and the wider native command catalog are separate work.
 Opening the model picker or selecting a model refreshes the provider's `/v1/models`
 listing when its five-minute cache expires. Buttons show the exact model ID.
 The panel shows the newest stable version in each supported family, followed by
-local Qwen when configured. Family aliases such as `sol` select the newest listed
+the discovered local models when configured. Family aliases such as `sol` select the newest listed
 version. Older listed versions are selectable by their full IDs. An exact command such as
 `/select_model gpt-6.2-sol medium persistent` pins that release across catalog
 refreshes and bot restarts. Existing persistent choices keep their exact IDs.
@@ -43,15 +43,18 @@ refreshes and bot restarts. Existing persistent choices keep their exact IDs.
 | `sol` | Sol | low, medium, high, xhigh, max |
 | `terra` | Terra | none, low, medium, high, xhigh, max |
 | `luna` | Luna | none, low, medium, high, xhigh, max |
-| `qwen` | Local Qwen on Spark; no per-token API charge for its answers | Provider default |
+| `spark` (legacy alias `qwen`) | Models served by the local Spark provider | Provider default |
 
-Configure the local Chat Completions service through `SPARK_BASE_URL` and
-`SPARK_ANSWER_MODEL`; set `SPARK_API_KEY` if the local service requires one. Keep credentials and deployment
-addresses outside the repository. The Qwen answer preset handles text. Choose
-a vision-capable primary model for direct questions about a photo. Local photo
-memory and Telegram clip analysis have their own selections in the media menu.
-Embeddings and other auxiliary roles use their configured providers. A failed
-local inference leaves that task unavailable.
+Set `SPARK_BASE_URL` to the local Chat Completions endpoint and supply
+`SPARK_API_KEY` if required. Aigan discovers model IDs through the provider's
+models endpoint and refreshes the catalog after one minute or a missing-model
+response. The menu shows the served IDs. Choose a specific model when several
+are available. A sole replacement is followed automatically. When an existing
+selection cannot be resolved, choose a model again in `/model`.
+
+Direct photo questions use the selected local model after a successful native
+image check. Photo memory and clip analysis have separate media selections.
+Embeddings and other auxiliary roles use their configured providers.
 
 Supported combinations are checked before persistence or inference. The catalog
 describes API compatibility; it does not guarantee that an account has model
@@ -93,11 +96,11 @@ Open **Моделі медіаінструментів** from `/model` or `/sett
 
 New chats and tools reset to their defaults use `gpt-6-luna` for photo descriptions and `gpt-6.1-terra` for Telegram clips, TikTok and other public video links. These vision defaults use `none` reasoning effort. The TikTok model choice is saved even when the server has disabled link inspection or TikTok refuses the media download. In the latter case, participants can send the clip as a Telegram video attachment.
 
-**Відео за посиланням** applies to an explicit question about a public HTTPS MP4 or an HTML page that declares its MP4 in a video player. An installation with frame extraction enabled can opt in with `PUBLIC_VIDEO_URL_ENABLED=true`. The default is off. Ask in the same message as the link or reply to the message containing it. Both web reading and public video analysis must be enabled for the chat. Eligible chats can select the locally qualified **Spark / Qwen** model here as well.
+**Відео за посиланням** applies to an explicit question about a public HTTPS MP4 or an HTML page that declares its MP4 in a video player. An installation with frame extraction enabled can opt in with `PUBLIC_VIDEO_URL_ENABLED=true`. The default is off. Ask in the same message as the link or reply to the message containing it. Both web reading and public video analysis must be enabled for the chat. Eligible chats can select the locally qualified **Spark · model ID** model here as well.
 
 YouTube uses public captions first. The audio menu offers file transcription models. The photo and video menus offer image-capable cloud models, including Mini. The video model interprets sampled frames and any extracted speech. Participants can make persistent vision selections within their chat model ceiling. Administrators and the owner can select from all supported options returned by discovery.
 
-**Spark / Qwen · локально** appears under **Фото для пам’яті**, **Відео Telegram** and **Відео TikTok** after a background check reads a random number from a synthetic image. Use **Оновити** if the check was still running when the panel opened. Selecting the local model for photos sends one bounded still image with a fixed description request. For an available clip it answers the current question from up to four numbered samples in one image. Speech recognition, when requested, uses the configured cloud transcription route. The choices apply independently to future work in the current chat. **Типова модель інструмента** resets one choice.
+**Spark · model ID** appears under **Фото для пам’яті**, **Відео Telegram** and **Відео TikTok** after a background check reads a random number from a synthetic image. Use **Оновити** if the check was still running when the panel opened. Selecting the local model for photos sends one bounded still image with a fixed description request. For an available clip it answers the current question from up to four numbered samples in one image. Speech recognition, when requested, uses the configured cloud transcription route. The choices apply independently to future work in the current chat. **Типова модель інструмента** resets one choice.
 
 Open **Інструменти** to allow or block web search and page reading, YouTube
 transcripts, sending public internet images, random draws, video inspection or Sensity media checks independently.

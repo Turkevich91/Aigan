@@ -20,7 +20,7 @@ from telegram.error import TelegramError
 from chat_model_settings import (
     MEDIA_MODEL_DEFAULTS, MEDIA_TOOL_LABELS, MINI_VISION_MODEL, TRANSCRIPTION_MODELS, media_model_allowed,
     MODEL_CATALOG, REPLY_LENGTH_LABELS, ReplyLengthSetting,
-    SPARK_MODEL,
+    SPARK_MODEL, spark_capabilities,
     ChatModelSettingsStore,
     InvalidModelSelection,
     ModelCapability,
@@ -30,12 +30,14 @@ from chat_model_settings import (
     parse_model_selection,
 )
 
+from spark_model_ids import is_spark_model, spark_model_id
 from chat_tool_policy import CHAT_TOOLS, ChatToolPolicy
 
 PANEL_TITLE = "Налаштування моделі · цей чат"
 HUB_TITLE = "Налаштування чату"
 INHERITED_REPLY_LENGTH = "Як у бота (типово)"
 CALLBACK_PREFIX = "cm:"
+_PAGE_SIZE = 12
 CONTROL_NAMES = ("model", "settings", "select_model")
 _CONTROL_RE = re.compile(r"^/(model|settings|select_model)(?:@([A-Za-z0-9_]+))?(?:\s+|$)", re.IGNORECASE)
 DURATIONS = ((900, "15 хв"), (3600, "1 год"), (14400, "4 год"), (None, "Постійно"))
@@ -126,6 +128,7 @@ class _Panel:
     media_revision: int = 0
     media_selected: str | None = None
     media_options: tuple[str, ...] = ()
+    page: int = 0
 
 
 class ChatModelUI:
@@ -142,6 +145,10 @@ class ChatModelUI:
         spark_available: Callable[[], bool] = lambda: False,
         tool_available: Callable[[str], bool] = lambda key: key != "tiktok",
         spark_media_available: Callable[[], bool] = lambda: False,
+        get_spark_models: Callable[[], Awaitable[tuple[str, ...]]] | None = None,
+        spark_model_has_vision: Callable[[str], bool] = lambda _: False,
+        effective_spark_model: Callable[[str], str | None] | None = None,
+        spark_tools_status: Callable[[str], bool | None] | None = None,
         get_catalog: Callable[[], Awaitable[tuple[ModelCapability, ...]]] | None = None,
         get_media_catalog: Callable[[], Awaitable[tuple[str, ...]]] | None = None,
         media_default: Callable[[str], str] = MEDIA_MODEL_DEFAULTS.__getitem__,
@@ -158,6 +165,10 @@ class ChatModelUI:
         self.spark_available = spark_available
         self.tool_available = tool_available
         self.spark_media_available = spark_media_available
+        self.get_spark_models = get_spark_models
+        self.spark_model_has_vision = spark_model_has_vision
+        self.effective_spark_model = effective_spark_model or (lambda _: None)
+        self.spark_tools_status = spark_tools_status or (lambda _: None)
         self.get_catalog = get_catalog
         self.get_media_catalog = get_media_catalog
         self.media_default = media_default
@@ -172,14 +183,37 @@ class ChatModelUI:
         return self.store.resolve(chat_id, model, effort)
 
     async def _catalog(self) -> tuple[ModelCapability, ...]:
-        return await self.get_catalog() if self.get_catalog is not None else MODEL_CATALOG
+        cloud = await self.get_catalog() if self.get_catalog is not None else MODEL_CATALOG
+        if self.get_spark_models is None:
+            return cloud
+        local = spark_capabilities(await self.get_spark_models())
+        return tuple(c for c in cloud if not is_spark_model(c.model)) + (local or (MODEL_CATALOG[-1],))
+
+    def _spark_selectable(self, model: str) -> bool:
+        if model != SPARK_MODEL:
+            return True
+        return self.get_spark_models is None and self.spark_available()
+
+    def _display_model(self, model: str) -> str:
+        if not is_spark_model(model):
+            return model
+        if self.get_spark_models is None:
+            raw = spark_model_id(model)
+            name = "Spark · " + raw if raw else "Spark"
+            return name if self.spark_available() else name + " (недоступний)"
+        current = self.effective_spark_model(model)
+        if current:
+            return "Spark · " + current
+        selected = spark_model_id(model)
+        return "Spark · " + (selected + " (недоступна)" if selected else "обери доступну модель")
 
     @staticmethod
     def _panel_models(catalog: tuple[ModelCapability, ...]) -> tuple[ModelCapability, ...]:
         # The catalog orders each family newest first. Commands still accept older exact IDs.
         latest = {}
         for capability in catalog:
-            latest.setdefault(capability.aliases[0], capability)
+            key = capability.model if is_spark_model(capability.model) else capability.aliases[0]
+            latest.setdefault(key, capability)
         return tuple(latest.values())
 
     def _role(self, actor_id: int) -> str:
@@ -221,11 +255,16 @@ class ChatModelUI:
             oldest = min(self._panels, key=lambda key: self._panels[key].expires_at)
             self._panels.pop(oldest, None)
 
-    @staticmethod
-    def _draft(profile: Any, ceiling: tuple[str, str] | None, catalog: tuple[ModelCapability, ...]) -> tuple[str, str]:
+    def _draft(self, profile: Any, ceiling: tuple[str, str] | None, catalog: tuple[ModelCapability, ...]) -> tuple[str, str]:
         try:
-            family = get_model_capability(profile.model).aliases[0]
-            capability = get_model_capability(family, catalog)
+            if is_spark_model(profile.model):
+                effective = self.effective_spark_model(profile.model)
+                capability = next((c for c in catalog if effective and c.spark_id == effective), None)
+                if capability is None:
+                    return profile.model, profile.reasoning_effort
+            else:
+                family = get_model_capability(profile.model).aliases[0]
+                capability = get_model_capability(family, catalog)
         except InvalidModelSelection:
             capability = catalog[0]
         effort = profile.reasoning_effort
@@ -257,7 +296,7 @@ class ChatModelUI:
                 lines.append("Обери інструмент. Його модель діє для всіх у цьому чаті.")
             else:
                 current = panel.media_selected or self.media_default(panel.media_tool)
-                lines.extend([MEDIA_TOOL_LABELS[panel.media_tool], f"Зараз: <code>{html.escape(current)}</code>.",
+                lines.extend([MEDIA_TOOL_LABELS[panel.media_tool], f"Зараз: <code>{html.escape(self._display_model(current))}</code>.",
                               "Натисни модель, щоб застосувати її до нових запитів."])
                 if panel.media_tool == "tiktok":
                     if not self.tool_available("tiktok"):
@@ -269,8 +308,8 @@ class ChatModelUI:
                         lines.append("Аналіз відеопосилань на сервері вимкнено. Вибір моделі можна зберегти.")
                     lines.append("Для прямого MP4 або публічної сторінки з відеоплеєром. "
                                  "Потрібні дозволи на вебчитання та аналіз відео за посиланням.")
-                if panel.media_tool in ("video", "tiktok", "public_video") and SPARK_MODEL in panel.media_options:
-                    lines.append("Spark / Qwen аналізує кадри локально. Для розпізнавання мовлення використовується OpenAI.")
+                if panel.media_tool in ("video", "tiktok", "public_video") and any(is_spark_model(m) for m in panel.media_options):
+                    lines.append("Spark аналізує кадри локально. Для розпізнавання мовлення використовується OpenAI.")
             if notice:
                 lines.append(html.escape(notice))
             return "\n".join(lines)
@@ -287,7 +326,7 @@ class ChatModelUI:
         lines = [
             f"<b>{PANEL_TITLE}</b>",
             "Діє для всього поточного чату, включно з усіма темами.",
-            f"Зараз: <code>{html.escape(profile.model)}</code> · <code>{html.escape(profile.reasoning_effort)}</code>",
+            f"Зараз: <code>{html.escape(self._display_model(profile.model))}</code> · <code>{html.escape(profile.reasoning_effort)}</code>",
         ]
         if profile.overridden:
             if profile.expires_at is None:
@@ -299,31 +338,44 @@ class ChatModelUI:
             lines.append("Зараз діють типові налаштування.")
         updated = datetime.fromtimestamp(self.clock(), timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         lines.append(f"Стан на {updated}.")
-        if all(cap.model == SPARK_MODEL for cap in panel.catalog) and not self.spark_available():
+        if all(cap.model == SPARK_MODEL for cap in panel.catalog) and not self._spark_selectable(SPARK_MODEL):
             lines.append("Зараз немає доступних моделей для вибору. Спробуй «Оновити» пізніше.")
             if notice:
                 lines.append(html.escape(notice))
             return "\n".join(lines)
         if panel.member_ceiling is not None:
             model, effort = panel.member_ceiling
-            alias = get_model_capability(model).aliases[0]
+            alias = html.escape(self._display_model(model)) if is_spark_model(model) else get_model_capability(model).aliases[0]
             lines.append(f"Без таймера можна обрати {alias}/{effort} або нижче.")
             if member_duration_limit("astra", "low", panel.member_ceiling) == 900:
                 lines.append("Вище цієї межі можна обрати профіль до Astra/low включно на строк до 15 хв.")
         lines.extend([
             "",
-            f"Вибір: <code>{html.escape(panel.model)}</code> · <code>{html.escape(panel.effort)}</code> · {self._duration_label(panel.duration_seconds)}.",
+            f"Вибір: <code>{html.escape(self._display_model(panel.model))}</code> · <code>{html.escape(panel.effort)}</code> · {self._duration_label(panel.duration_seconds)}.",
             {"model": "1/3 · Обери модель.",
              "effort": "2/3 · Обери рівень міркування.",
              "duration": "3/3 · Обери термін.",
              "confirm": "Перевір вибір і натисни «Застосувати»."}[panel.stage],
         ])
-        if SPARK_MODEL in {panel.model, profile.model}:
-            lines.append("Spark / Qwen генерує текст локально без оплати за токени відповіді. "
+        if is_spark_model(panel.model):
+            tool_status = self.spark_tools_status(panel.model)
+            if tool_status is not None:
+                lines.append("Виклик інструментів · " + ("перевірено" if tool_status else "перевірка не пройшла"))
+        if any(is_spark_model(m) for m in (panel.model, profile.model)):
+            lines.append("Spark генерує текст локально без оплати за токени відповіді. "
                          "Допоміжні запити, зокрема для пам’яті, можуть тарифікуватися окремо.")
         if notice:
             lines.extend(["", html.escape(notice)])
         return "\n".join(lines)
+
+    @staticmethod
+    def _choice_label(model: str, index: int) -> str:
+        if not is_spark_model(model):
+            return model
+        raw = spark_model_id(model)
+        if raw is None:
+            return "Spark · локально"
+        return "Spark · " + (raw if len(raw) <= 52 else f"{raw[:26]}…{raw[-14:]} · {index + 1}")
 
     @staticmethod
     def _data(panel: _Panel, action: str, index: int | None = None) -> str:
@@ -339,6 +391,20 @@ class ChatModelUI:
     def _markup(self, panel: _Panel) -> InlineKeyboardMarkup:
         def button(label: str, action: str, index: int | None = None):
             return InlineKeyboardButton(label, callback_data=self._data(panel, action, index))
+        def page_rows(choices):
+            pages = max(1, (len(choices) + _PAGE_SIZE - 1) // _PAGE_SIZE)
+            panel.page = max(0, min(panel.page, pages - 1))
+            start = panel.page * _PAGE_SIZE
+            result = choices[start:start + _PAGE_SIZE]
+            if pages > 1:
+                nav = []
+                if panel.page:
+                    nav.append(button("← Попередні", "p"))
+                if panel.page + 1 < pages:
+                    nav.append(button("Наступні →", "k"))
+                result.append(nav)
+            return result
+
         rows = []
         if panel.stage in {"hub", "length"}:
             if panel.stage == "hub":
@@ -366,9 +432,13 @@ class ChatModelUI:
                 rows = [[button(label, "i", index)] for index, label in enumerate(MEDIA_TOOL_LABELS.values())]
             else:
                 current = panel.media_selected or self.media_default(panel.media_tool)
-                rows = [[button(("✓ " if model == current else "") +
-                                ("Spark / Qwen · локально" if model == SPARK_MODEL else model), "s", index)]
-                        for index, model in enumerate(panel.media_options)]
+                effective = self.effective_spark_model(current) if is_spark_model(current) else None
+                rows = []
+                for index, model in enumerate(panel.media_options):
+                    selected = model == current or (is_spark_model(model) and effective and spark_model_id(model) == effective)
+                    name = self._choice_label(model, index)
+                    rows.append([button(("✓ " if selected else "") + name, "s", index)])
+                rows = page_rows(rows)
                 rows.append([button("Типова модель інструмента", "u")])
             rows.append([button("Назад", "b"), button("Оновити", "f"), button("Закрити", "x")])
             return InlineKeyboardMarkup(rows)
@@ -384,10 +454,11 @@ class ChatModelUI:
                 if not any(self._duration_allowed(panel, capability.model, effort, 900)
                            for effort in capability.reasoning_efforts):
                     continue
-                label = capability.model
+                label = self._choice_label(capability.model, index)
                 if capability.model == SPARK_MODEL:
-                    label = "Spark / Qwen · локально, безплатно" if self.spark_available() else "Spark / Qwen · недоступний"
+                    label = "Spark · локально, безплатно" if self._spark_selectable(SPARK_MODEL) else "Spark · недоступний"
                 rows.append([button(("✓ " if capability.model == panel.model else "") + label, "m", index)])
+            rows = page_rows(rows)
             if (panel.member_ceiling is not None and member_duration_limit("astra", "low", panel.member_ceiling) == 900
                     and any("astra" in cap.aliases for cap in panel.catalog)):
                 rows.append([button("Astra/low · 15 хв", "q")])
@@ -517,8 +588,8 @@ class ChatModelUI:
                 await self._notice(message, "Відновлено базовий профіль для всього поточного чату.")
             elif select:
                 selection = parse_model_selection(control.arguments, catalog)
-                if selection.model == SPARK_MODEL and not self.spark_available():
-                    await self._notice(message, "Spark / Qwen не налаштований. Обери іншу модель у /model.")
+                if not self._spark_selectable(selection.model):
+                    await self._notice(message, "Модель Spark зараз недоступна. Обери іншу модель у /model.")
                     return True
                 previous = self._profile(chat_id)
                 profile = self.store.apply(chat_id, selection.model, selection.reasoning_effort,
@@ -528,7 +599,7 @@ class ChatModelUI:
                 if profile.expires_at is not None:
                     deadline = datetime.fromtimestamp(profile.expires_at, timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
                     term = f"до {deadline}"
-                await self._notice(message, f"Застосовано {profile.model} · {profile.reasoning_effort} "
+                await self._notice(message, f"Застосовано {self._display_model(profile.model)} · {profile.reasoning_effort} "
                                             f"для всього поточного чату ({term}).")
             else:
                 await self._notice(message, "Відкрий /model або використай /select_model astra-low 15m. "
@@ -598,7 +669,10 @@ class ChatModelUI:
             local_indices = {str(i) for i, tool in enumerate(MEDIA_TOOL_LABELS) if media_model_allowed(tool, SPARK_MODEL)}
             wants_local = ((panel.stage == "media" and action == "i" and option in local_indices)
                            or (panel.stage == "media_models" and media_model_allowed(panel.media_tool, SPARK_MODEL)))
-            if wants_local and self.spark_media_available():
+            if wants_local and self.get_spark_models is not None:
+                local_models = spark_capabilities(await self.get_spark_models())
+                media_catalog = (*media_catalog, *(c.model for c in local_models if self.spark_model_has_vision(c.spark_id)))
+            elif wants_local and self.spark_media_available():
                 media_catalog = (*media_catalog, SPARK_MODEL)
         if role == "member" and chat_type != "private":
             if not await self._is_current_member(context.bot, chat_id, user_id):
@@ -612,7 +686,7 @@ class ChatModelUI:
             return
         indexed = action in {"m", "e", "d", "v", "i", "s", "n"}
         if ((indexed and (not option.isascii() or not option.isdigit() or len(option) > 3))
-                or (not indexed and (option != "-" or action not in {"a", "r", "f", "b", "x", "t", "z", "q", "h", "u", "l", "j", "g", "y"}))):
+                or (not indexed and (option != "-" or action not in {"a", "r", "f", "b", "x", "t", "z", "q", "h", "u", "l", "j", "g", "y", "k", "p"}))):
             await self._answer(query, "Невідома дія.", alert=True)
             return
         if role == "member" and (panel.stage == "length" or action in {"l", "j", "n", "y"}):
@@ -643,7 +717,7 @@ class ChatModelUI:
         if panel.stage == "tools" and action not in {"v", "z", "b", "f"}:
             await self._answer(query, "Недоступна дія.", alert=True)
             return
-        if media_stage and action not in {"i", "s", "u", "b", "f"}:
+        if media_stage and action not in {"i", "s", "u", "b", "f", "p", "k"}:
             await self._answer(query, "Недоступна дія.", alert=True)
             return
         if ((panel.stage == "hub" and action not in {"l", "j", "g", "t", "h", "f"})
@@ -655,7 +729,9 @@ class ChatModelUI:
             return
         notice = ""
         try:
-            if action == "l" and panel.stage == "hub":
+            if action in {"k", "p"} and panel.stage in {"model", "media_models"}:
+                panel.page += 1 if action == "k" else -1
+            elif action == "l" and panel.stage == "hub":
                 self._refresh_length(panel)
                 panel.stage = "length"
             elif panel.stage == "length" and action in {"n", "y"}:
@@ -673,6 +749,7 @@ class ChatModelUI:
                 else:
                     panel.undo_length = None
             elif action == "g" and panel.stage == "hub":
+                panel.page = 0
                 panel.catalog = self._panel_models(catalog)
                 panel.settings_revision = profile.revision
                 panel.model, panel.effort = self._draft(profile, panel.member_ceiling, panel.catalog)
@@ -693,6 +770,7 @@ class ChatModelUI:
                 elif (action == "i" and panel.stage == "media" and int(option) < len(MEDIA_TOOL_LABELS)
                       or action == "f" and panel.stage == "media_models"):
                     key = tuple(MEDIA_TOOL_LABELS)[int(option)] if action == "i" else panel.media_tool
+                    panel.page = 0
                     panel.media_tool = key
                     panel.media_options = tuple(m for m in media_catalog if media_model_allowed(panel.media_tool, m, panel.member_ceiling))
                     panel.media_selected, panel.media_revision = self.store.media_selection(chat_id, panel.media_tool)
@@ -736,8 +814,8 @@ class ChatModelUI:
                 panel.stage = "confirm"
             elif action == "m" and panel.stage == "model" and int(option) < len(panel.catalog):
                 capability = panel.catalog[int(option)]
-                if capability.model == SPARK_MODEL and not self.spark_available():
-                    await self._answer(query, "Spark / Qwen не налаштований.", alert=True)
+                if not self._spark_selectable(capability.model):
+                    await self._answer(query, "Модель Spark зараз недоступна.", alert=True)
                     return
                 efforts = [e for e in capability.reasoning_efforts if self._duration_allowed(panel, capability.model, e, 900)]
                 if not efforts:
@@ -766,11 +844,12 @@ class ChatModelUI:
                 if not any(capability.model == panel.model for capability in catalog):
                     await self._answer(query, "Цієї моделі вже немає у списку. Натисни «Оновити».", alert=True)
                     return
-                if panel.model == SPARK_MODEL and not self.spark_available():
-                    await self._answer(query, "Spark / Qwen не налаштований.", alert=True)
+                if not self._spark_selectable(panel.model):
+                    await self._answer(query, "Модель Spark зараз недоступна.", alert=True)
                     return
                 profile = self.store.apply(chat_id, panel.model, panel.effort, panel.duration_seconds,
                                            role=role, expected_revision=panel.settings_revision, catalog=catalog)
+                panel.page = 0
                 panel.catalog = self._panel_models(catalog)
                 panel.settings_revision = profile.revision
                 panel.stage = "model"
@@ -784,6 +863,7 @@ class ChatModelUI:
                 panel.stage = "model"
                 notice = "Відновлено базовий профіль чату."
             elif action == "f":
+                panel.page = 0
                 panel.catalog = self._panel_models(catalog)
                 panel.settings_revision = profile.revision
                 panel.model, panel.effort = self._draft(profile, panel.member_ceiling, panel.catalog)
@@ -793,7 +873,7 @@ class ChatModelUI:
                 self._refresh_length(panel)
                 panel.stage = "hub"
             elif action == "b" and panel.stage != "model":
-                previous_to_duration = "model" if panel.model == SPARK_MODEL else "effort"
+                previous_to_duration = "model" if is_spark_model(panel.model) else "effort"
                 panel.stage = {"effort": "model", "duration": previous_to_duration, "confirm": "duration"}[panel.stage]
             else:
                 raise InvalidModelSelection("invalid_panel_action")

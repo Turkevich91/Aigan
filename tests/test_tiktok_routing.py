@@ -266,7 +266,8 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
                 cloud_stt.reset_mock()
                 self.delivery.reset_mock()
                 self.message = FakeMessage(request + " " + LINK, chat_type="private", message_id=400+i)
-                async def local(instructions, model_input, *, schema, before_call):
+                async def local(instructions, model_input, *, schema, before_call, selection):
+                    self.assertEqual(selection, main.SPARK_MODEL)
                     before_call()
                     if schema == main.VIDEO_INTENT_FORMAT["format"]:
                         self.assertEqual(instructions, main.TIKTOK_INTENT_INSTRUCTIONS)

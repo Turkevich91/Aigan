@@ -15,6 +15,7 @@ import sqlite3
 import time
 from typing import Callable, Iterable, Sequence
 
+from spark_model_ids import SPARK_MODEL, is_spark_model, spark_model_key
 from chat_tool_policy import ChatToolPolicy, TOOL_KEYS
 
 
@@ -43,7 +44,7 @@ MEDIA_MODEL_DEFAULTS = {
 
 
 def media_effort(model: str) -> str:
-    if model == SPARK_MODEL:
+    if is_spark_model(model):
         return "auto"
     if model == MINI_VISION_MODEL:
         return "none"
@@ -54,7 +55,7 @@ def media_effort(model: str) -> str:
 
 
 def media_model_allowed(tool: str, model: str, ceiling: tuple[str, str] | None = None) -> bool:
-    if model == SPARK_MODEL:
+    if is_spark_model(model):
         return tool in VISUAL_MEDIA_TOOLS and (ceiling is None or member_duration_limit(model, "auto", ceiling) is None)
     if tool == "youtube":
         return model in TRANSCRIPTION_MODELS
@@ -77,9 +78,9 @@ class ModelCapability:
     aliases: tuple[str, ...]
     reasoning_efforts: tuple[str, ...]
     supports_images: bool = True
+    spark_id: str | None = None
 
 
-SPARK_MODEL = "spark-qwen"
 _REASONING = ("low", "medium", "high", "xhigh", "max")
 MODEL_CATALOG = (
     ModelCapability("gpt-6-astra", ("astra",), _REASONING),
@@ -90,6 +91,13 @@ MODEL_CATALOG = (
 )
 _FAMILIES = {entry.aliases[0]: entry for entry in MODEL_CATALOG}
 _PROVIDER_MODEL = re.compile(r"gpt-([1-9][0-9]?(?:\.(?:0|[1-9][0-9]{0,2})){0,2})-(astra|sol|terra|luna)")
+
+
+def spark_capabilities(ids: tuple[str, ...]) -> tuple[ModelCapability, ...]:
+    template = _FAMILIES["spark"]
+    if len(ids) == 1:
+        return (replace(template, model=spark_model_key(ids[0]), aliases=(*template.aliases, SPARK_MODEL), spark_id=ids[0]),)
+    return tuple(replace(template, model=spark_model_key(raw), aliases=(), spark_id=raw) for raw in ids)
 
 
 def _provider_version(model: str) -> tuple[int, ...]:
@@ -146,8 +154,12 @@ def get_model_capability(model: str, catalog: Sequence[ModelCapability] | None =
     if isinstance(model, str):
         normalized = model.strip().casefold()
         for entry in MODEL_CATALOG if catalog is None else catalog:
-            if normalized == entry.model or normalized in entry.aliases:
+            if model == entry.model or normalized in entry.aliases:
                 return entry
+            if entry.spark_id is None and normalized == entry.model:
+                return entry
+        if catalog is None and is_spark_model(model):
+            return replace(_FAMILIES["spark"], model=model)
         if catalog is None and _provider_version(normalized):
             return replace(_FAMILIES[normalized.rsplit("-", 1)[1]], model=normalized)
     raise InvalidModelSelection("unsupported_model")
@@ -209,12 +221,13 @@ def parse_model_selection(
         parts = list(arguments)
     if not parts or len(parts) > 3 or any(not isinstance(part, str) for part in parts):
         raise InvalidModelSelection("invalid_selection_arguments")
-    token = parts.pop(0).casefold()
+    token = parts.pop(0)
     effort = "low"
     try:
         capability = get_model_capability(token, catalog)
     except InvalidModelSelection:
         model_token, separator, effort = token.rpartition("-")
+        effort = effort.casefold()
         if not separator:
             raise InvalidModelSelection("unsupported_model") from None
         capability = get_model_capability(model_token, catalog)

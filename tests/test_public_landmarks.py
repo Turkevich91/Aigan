@@ -235,6 +235,9 @@ class PublicLandmarksTests(unittest.IsolatedAsyncioTestCase):
                 text = await landmarks.analyze_public_landmark(photo(), model="test-model", effort="low", english=True)
                 self.assertIn("unverified", text)
                 run.assert_awaited_once()
+                await landmarks.analyze_public_landmark(photo(), model="test-model", effort="auto", english=True)
+                self.assertEqual(run.await_count, 2)
+                self.assertIsNone(run.await_args.args[0].model_settings.reasoning)
             with patch.object(landmarks, "tool_allowed", side_effect=(True, True, False)), \
                     patch.object(landmarks.Runner, "run", side_effect=fake_run):
                 text = await landmarks.analyze_public_landmark(photo(), model="test-model", effort="low", english=True)

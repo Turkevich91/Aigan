@@ -8,9 +8,10 @@ import secrets
 from time import monotonic
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from openai import BadRequestError
+from openai import BadRequestError, NotFoundError
 
-from spark_answer import SparkAnswerProvider
+from spark_answer import SparkAnswerProvider, SparkSelectionError
+from spark_model_ids import SPARK_MODEL, spark_model_id
 
 
 # The local Qwen template needs one image position for its one attached image.
@@ -67,94 +68,160 @@ def _frame_sheet(frames: list[tuple[str, str]]) -> str:
     return _jpeg_url(grid)
 
 
+class _OutputLimit(ValueError):
+    pass
+
+
 class SparkMediaVision:
     def __init__(self, provider: SparkAnswerProvider | None) -> None:
         self.provider = provider
-        self._mode = None
-        self._refresh_at = 0.0
+        self._qualifications: dict[str, tuple[str | None, float, int]] = {}
         self._lock = asyncio.Lock()
-        self._background: asyncio.Task | None = None
+        self._background: dict[str, asyncio.Task] = {}
 
-    def menu_available(self) -> bool:
+    def menu_available(self, selection: str = SPARK_MODEL) -> bool:
         if self.provider is None:
             return False
-        if monotonic() < self._refresh_at:
-            return self._mode is not None
-        if self._background is None or self._background.done():
-            self._background = asyncio.create_task(self.available(), context=contextvars.Context())
+        model = self.provider.cached_model(selection)
+        if model is not None and model in self._qualifications:
+            mode, expires, generation = self._qualifications[model]
+            if monotonic() < expires and generation == self.provider.catalog_generation:
+                return mode is not None
+        if selection not in self._background and len(self._background) < 4:
+            task = asyncio.create_task(self.available(selection), context=contextvars.Context())
+            self._background[selection] = task
+            task.add_done_callback(lambda done: self._background.pop(selection, None))
         return False
 
     async def close(self) -> None:
-        if self._background is not None:
-            self._background.cancel()
-            await asyncio.gather(self._background, return_exceptions=True)
-            self._background = None
-        self._mode = None
-        self._refresh_at = 0.0
+        tasks = list(self._background.values())
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._background.clear()
+        self._qualifications.clear()
 
-    async def _complete(self, instructions, content, *, max_tokens, timeout, before_call=None, **options):
+    async def _complete(self, model, mode, instructions, content, *, max_tokens, timeout, before_call=None, **options):
         messages = [{"role": "system", "content": instructions}] if instructions else []
         messages.append({"role": "user", "content": content})
+        if mode == "native_fast":
+            options["reasoning_effort"] = "none"
         if before_call is not None:
             before_call()
         response = await self.provider.async_client().chat.completions.create(
-            model=self.provider.model, messages=messages, temperature=0,
+            model=model, messages=messages, temperature=0,
             max_tokens=max_tokens, timeout=timeout, **options,
         )
         choice = response.choices[0]
+        if response.model != model:
+            raise ValueError("incomplete_spark_media")
+        if choice.finish_reason == "length":
+            raise _OutputLimit("incomplete_spark_media")
         answer = (choice.message.content or "").strip()
-        if (response.model != self.provider.model or choice.finish_reason != "stop"
-                or not answer or "<|" in answer or "|>" in answer):
+        if choice.finish_reason != "stop" or not answer or "<|" in answer or "|>" in answer:
             raise ValueError("incomplete_spark_media")
         return response
 
-    async def _read(self, image: str, question: str, mode: str, *, probe=False, instructions="", before_call=None):
+    async def _read(self, model, mode, image, question, *, probe=False, instructions="", before_call=None):
         if "<|" in question or "|>" in question:
             raise ValueError("reserved_local_media_text")
         blocks = [{"type": "image_url", "image_url": {"url": image}}]
         if mode == "explicit":
             blocks.append({"type": "text", "text": _IMAGE_POSITION})
         blocks.append({"type": "text", "text": question})
-        return await self._complete(instructions, blocks, max_tokens=24 if probe else 480,
+        return await self._complete(model, mode, instructions, blocks, max_tokens=24 if probe else 480,
                                     timeout=4 if probe else 45, before_call=before_call)
 
-    async def available(self) -> bool:
-        if self.provider is None:
-            return False
-        async with self._lock:
-            if monotonic() < self._refresh_at:
-                return self._mode is not None
-            target = str(100_000 + secrets.randbelow(900_000))
-            image = Image.new("RGB", (512, 244), "white")
-            ImageDraw.Draw(image).text((55, 50), target, font=ImageFont.load_default(size=74), fill="black")
-            buf = io.BytesIO()
-            image.save(buf, format="JPEG")
-            url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
-            self._mode = None
+    async def _probe(self, model):
+        target = str(100_000 + secrets.randbelow(900_000))
+        image = Image.new("RGB", (512, 244), "white")
+        ImageDraw.Draw(image).text((55, 50), target, font=ImageFont.load_default(size=74), fill="black")
+        url = _jpeg_url(image)
+        modes = ["native"]
+        if re.search(r"(?:^|[/_-])qwen3[._-]6(?:$|[/_-])", model, re.I):
+            modes.append("explicit")
+        for mode in modes:
             try:
-                # A changed server may support native image input. Never add two positions.
-                for mode in ("native", "explicit"):
-                    try:
-                        result = await self._read(url, _PROBE, mode, probe=True)
-                    except (BadRequestError, ValueError):
-                        continue
-                    if result.choices[0].message.content.strip() == target:
-                        self._mode = mode
-                        break
+                response = await self._read(model, mode, url, _PROBE, probe=True)
+            except _OutputLimit:
+                # Negotiate short reasoning only when a plain native probe exhausts its budget.
+                if mode == "native":
+                    modes.append("native_fast")
+                continue
+            except (BadRequestError, ValueError):
+                continue
+            if response.choices[0].message.content.strip() == target:
+                return mode
+        return None
+
+    async def _qualified_mode(self, model):
+        async with self._lock:
+            now = monotonic()
+            generation = self.provider.catalog_generation
+            self._qualifications = {key: entry for key, entry in self._qualifications.items()
+                                    if now < entry[1] and generation == entry[2]}
+            if model in self._qualifications:
+                return self._qualifications[model][0]
+            try:
+                mode = await self._probe(model)
+            except NotFoundError:
+                raise
             except Exception:
-                pass
-            self._refresh_at = monotonic() + (900 if self._mode else 60)
-            return self._mode is not None
+                mode = None
+            self._qualifications[model] = (mode, monotonic() + (900 if mode else 60), generation)
+            return mode
 
-    async def summarize(self, data_url: str):
+    async def _use(self, selection, operation=None):
+        if self.provider is None:
+            raise SparkSelectionError("unavailable")
+        model = await self.provider.resolve(selection)
+        for attempt in range(2):
+            try:
+                mode = await self._qualified_mode(model)
+                if operation is None:
+                    return model, mode
+                if mode is None:
+                    raise ValueError("spark_media_unavailable")
+                return await operation(model, mode)
+            except NotFoundError:
+                self._qualifications.pop(model, None)
+                if attempt:
+                    raise
+                await self.provider.refresh_missing(model)
+                replacement = await self.provider.resolve(selection)
+                if replacement == model:
+                    raise
+                model = replacement
+
+    async def available(self, selection: str = SPARK_MODEL) -> bool:
+        try:
+            _, mode = await self._use(selection)
+            return mode is not None
+        except (SparkSelectionError, NotFoundError):
+            return False
+
+    async def native_options(self, selection: str):
+        """An SDK image request must qualify the exact ID it is about to use."""
+        try:
+            model, mode = await self._use(selection)
+        except (SparkSelectionError, NotFoundError):
+            return None
+        if spark_model_id(selection) != model or mode not in {"native", "native_fast"}:
+            return None
+        return {"reasoning_effort": "none"} if mode == "native_fast" else {}
+
+    async def native_available(self, selection: str = SPARK_MODEL) -> bool:
+        try:
+            _, mode = await self._use(selection)
+            return mode in {"native", "native_fast"}
+        except (SparkSelectionError, NotFoundError):
+            return False
+
+    async def summarize(self, data_url: str, *, selection: str = SPARK_MODEL):
         photo = await asyncio.to_thread(_inline_photo, data_url)
-        if not await self.available():
-            raise ValueError("spark_photo_unavailable")
-        return await self._read(photo, _SUMMARY, self._mode)
+        return await self._use(selection, lambda model, mode: self._read(model, mode, photo, _SUMMARY))
 
-    async def clip_response(self, instructions, model_input, *, schema=None, before_call=None):
-        if not await self.available():
-            raise ValueError("spark_video_unavailable")
+    async def clip_response(self, instructions, model_input, *, schema=None, before_call=None, selection=SPARK_MODEL):
         if schema is not None:
             text = model_input
         else:
@@ -163,15 +230,18 @@ class SparkMediaVision:
         if not isinstance(text, str) or "<|" in text or "|>" in text:
             raise ValueError("reserved_local_media_text")
         if schema is not None:
-            return await self._complete(instructions, text, max_tokens=96, timeout=12, before_call=before_call,
-                response_format={"type": "json_schema", "json_schema": {k: v for k, v in schema.items() if k != "type"}})
+            return await self._use(selection, lambda model, mode: self._complete(
+                model, mode, instructions, text, max_tokens=96, timeout=12, before_call=before_call,
+                response_format={"type": "json_schema", "json_schema": {k: v for k, v in schema.items() if k != "type"}}))
         if len(content) == 1:
-            return await self._complete(instructions, text, max_tokens=480, timeout=45, before_call=before_call)
+            return await self._use(selection, lambda model, mode: self._complete(
+                model, mode, instructions, text, max_tokens=480, timeout=45, before_call=before_call))
         if (len(content) % 2 != 1 or any(a["type"] != "input_text" or b["type"] != "input_image"
                                          for a, b in zip(content[1::2], content[2::2]))):
             raise ValueError("invalid_clip_frames")
         frames = [(t["text"], im["image_url"]) for t, im in zip(content[1::2], content[2::2])]
         sheet = await asyncio.to_thread(_frame_sheet, frames)
-        return await self._read(sheet, text, self._mode, before_call=before_call,
-            instructions=instructions + "\nThe single image is a contact sheet. Tiles are numbered in chronological order. "
-            "Use each visible tile and its timestamp to answer the user's actual question.")
+        instructions += ("\nThe single image is a contact sheet. Tiles are numbered in chronological order. "
+                         "Use each visible tile and its timestamp to answer the user's actual question.")
+        return await self._use(selection, lambda model, mode: self._read(
+            model, mode, sheet, text, before_call=before_call, instructions=instructions))
