@@ -279,6 +279,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(instructions, main.TIKTOK_SPEECH_SCOPE_INSTRUCTIONS)
                         answer = json.dumps({"source": source, "evidence": quote})
                     else:
+                        self.assertEqual(instructions, main.TIKTOK_ANSWER_INSTRUCTIONS)
                         content = model_input[0]["content"]
                         has_images = any(part["type"] == "input_image" for part in content)
                         if expected_cloud:
