@@ -259,6 +259,9 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
             ("Переклади слова диктора.", "speech", "spoken_words", "слова диктора", True),
             ("Describe the scene and translate the dialogue.", "both", "spoken_words", "translate the dialogue", True),
             ("У чому суть ролика?", "both", "spoken_words", "суть ролика", True),
+            ("What is the point of this clip?", "frames", "spoken_words", "the point of this clip", True),
+            ("Summarize just the visuals.", "frames", "visual", "", False),
+            ("Describe the last frame.", "frames", "spoken_words", "summarize the dialogue", False),
             ("Transcribe the clip.", "speech", "spoken_words", "Transcribe", False),
         ]
         for i, (request, decision, source, quote, expected_cloud) in enumerate(cases):
@@ -276,6 +279,13 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(instructions, main.TIKTOK_SPEECH_SCOPE_INSTRUCTIONS)
                         answer = json.dumps({"source": source, "evidence": quote})
                     else:
+                        content = model_input[0]["content"]
+                        has_images = any(part["type"] == "input_image" for part in content)
+                        if expected_cloud:
+                            self.assertEqual(has_images, decision != "speech")
+                            self.assertEqual(json.loads(content[0]["text"])["speech_evidence"], "The spoken line.")
+                        else:
+                            self.assertTrue(has_images)
                         answer = "Answer from the available evidence."
                     return SimpleNamespace(model="local", usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content=answer))])
                 async def extract(source_path, ffmpeg, duration, transcribe):
@@ -290,7 +300,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
                     await self.dispatch()
                     await asyncio.gather(*main.telegram_turn_tasks)
                 self.assertEqual(int(expected_cloud), cloud_stt.await_count)
-                if i < 4:
+                if not expected_cloud and i != len(cases)-1:
                     extraction.assert_not_awaited()
                 delivered = self.delivery.await_args.args[1]
                 if source == "other_audio":

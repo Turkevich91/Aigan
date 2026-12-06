@@ -160,11 +160,15 @@ async def inspect_local_clip(source: Path, *, request: str, mode: str, adapter, 
                                    .get(result.failure_category, unreadable))
         speech = ("Audio was not inspected. The audio tool only transcribes spoken words."
                   if speech_scope else "Speech was not inspected.")
-        if mode in ("speech", "both") and result.metadata.get("has_audio") and speech_scope:
+        # A TikTok overview can be routed as frames even when its meaning depends on dialogue.
+        check_speech = mode in ("speech", "both") or source_family == "tiktok_clip"
+        if check_speech and result.metadata.get("has_audio") and speech_scope:
             scope = await speech_scope()
             if scope == "other_audio":
                 return "Можу розпізнати вимовлені слова. Окремо визначити музику чи фоновий шум не можу."
-            if scope != "spoken_words":
+            if scope == "spoken_words" and mode == "frames":
+                mode = "both"
+            elif scope != "spoken_words":
                 if mode == "speech" and scope != "visual":
                     return "Що саме перевірити: кадри чи вимовлені слова?"
                 mode = "frames"
