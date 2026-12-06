@@ -173,9 +173,14 @@ class SparkAnswerProvider:
     async def tools_available(self, selection: str = SPARK_MODEL) -> bool:
         try:
             model = await self.resolve(selection)
-        except SparkSelectionError:
+            try:
+                return await self._tools_for_model(model)
+            except NotFoundError:
+                await self.refresh_missing(model)
+                replacement = await self.resolve(selection)
+                return replacement != model and await self._tools_for_model(replacement)
+        except (SparkSelectionError, NotFoundError):
             return False
-        return await self._tools_for_model(model)
 
     async def _tools_for_model(self, model: str) -> bool:
         async with self._tool_lock:
@@ -243,6 +248,13 @@ class _SparkAgentModel(OpenAIChatCompletionsModel):
             for item in input
         )
 
+        if has_image and any(
+            isinstance(part, dict) and any(token in str(part.get("text", "")) for token in ("<|", "|>"))
+            for item in input if isinstance(item, dict) and isinstance(item.get("content"), list)
+            for part in item["content"]
+        ):
+            raise ValueError("reserved_local_media_text")
+
         async def fetch(model):
             settings = model_settings
             instructions = system_instructions
@@ -266,9 +278,13 @@ class _SparkAgentModel(OpenAIChatCompletionsModel):
             self.model = model
             result = await super(_SparkAgentModel, self)._fetch_response(
                 instructions, input, settings, offered_tools, output_schema, offered_handoffs, *args, **kwargs)
-            if unavailable and not isinstance(result, tuple):
-                if any(choice.message.tool_calls for choice in result.choices):
-                    raise SparkSelectionError("tools_unavailable")
+            if isinstance(result, tuple):
+                initial, stream = result
+                return initial, self._checked_stream(stream, model, unavailable)
+            if result.model != model:
+                raise ValueError("spark_model_mismatch")
+            if unavailable and any(choice.message.tool_calls for choice in result.choices):
+                raise SparkSelectionError("tools_unavailable")
             return result
 
         try:
@@ -282,7 +298,17 @@ class _SparkAgentModel(OpenAIChatCompletionsModel):
                 raise
             wire_id = replacement
             result = await fetch(wire_id)
-        if not isinstance(result, tuple) and result.model != wire_id:
-            raise ValueError("spark_model_mismatch")
         self._bound = wire_id
         return result
+
+    @staticmethod
+    async def _checked_stream(stream, model, tools_unavailable):
+        try:
+            async for chunk in stream:
+                if chunk.model != model:
+                    raise ValueError("spark_model_mismatch")
+                if tools_unavailable and any(choice.delta.tool_calls for choice in chunk.choices):
+                    raise SparkSelectionError("tools_unavailable")
+                yield chunk
+        finally:
+            await stream.close()

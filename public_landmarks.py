@@ -249,7 +249,7 @@ async def analyze_public_landmark(image_url: str, *, model: str | Model, effort:
 
                 agent = Agent(name="Public landmark identification", model=model, instructions=_POLICY,
                               tools=[read_landmark_article], output_type=LandmarkObservation,
-                              model_settings=ModelSettings(reasoning=Reasoning(effort=effort), max_tokens=1250,
+                              model_settings=ModelSettings(reasoning=None if effort == "auto" else Reasoning(effort=effort), max_tokens=1250,
                                                            store=False, parallel_tool_calls=False))
                 if not tool_allowed("web", before_call=True):
                     return unavailable

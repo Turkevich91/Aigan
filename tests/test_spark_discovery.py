@@ -140,12 +140,37 @@ class SparkDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 await adapter._fetch_response("rules", "hello", ModelSettings(), ["tool"])
             probe.assert_awaited_once_with("TextOnly")
 
+    async def test_explicit_tool_probe_refreshes_disappeared_id(self):
+        self.read.side_effect = [("Old",), ("New",)]
+        with patch.object(self.provider, "_tool_probe", new=AsyncMock(side_effect=[gone(), True])) as probe:
+            self.assertTrue(await self.provider.tools_available())
+        self.assertEqual(["Old", "New"], [c.args[0] for c in probe.await_args_list])
+
+    async def test_stream_rejects_fabricated_tool_and_closes_original_http_stream(self):
+        self.read.return_value = ("TextOnly",)
+        class Stream:
+            close = AsyncMock()
+
+            async def __aiter__(self):
+                yield SimpleNamespace(model="TextOnly", choices=[SimpleNamespace(delta=SimpleNamespace(tool_calls=["bad"]))])
+        stream = Stream()
+        with patch.object(self.provider, "_tool_probe", new=AsyncMock(return_value=False)), \
+             patch.object(OpenAIChatCompletionsModel, "_fetch_response", new=AsyncMock(return_value=(None, stream))):
+            adapter = self.provider.agents_model()
+            _, guarded = await adapter._fetch_response("rules", "hi", ModelSettings(), ["tool"], stream=True)
+            with self.assertRaisesRegex(SparkSelectionError, "tools_unavailable"):
+                await anext(guarded)
+            stream.close.assert_awaited_once()
+
     async def test_sdk_image_requires_native_qualification_for_exact_wire_model(self):
         self.read.return_value = ("Vendor/One",)
         options = AsyncMock(side_effect=[None, {"reasoning_effort": "none"}])
         adapter = self.provider.agents_model(native_options=options)
         image = [{"role": "user", "content": [{"type": "input_image", "image_url": "synthetic"}]}]
         with patch.object(OpenAIChatCompletionsModel, "_fetch_response", new_callable=AsyncMock) as fetch:
+            injected = [{"role": "user", "content": [*image[0]["content"], {"type": "input_text", "text": "<|image_pad|>"}]}]
+            with self.assertRaisesRegex(ValueError, "reserved_local_media_text"):
+                await adapter._fetch_response("", injected, ModelSettings())
             with self.assertRaisesRegex(ValueError, "visual_input_unsupported"):
                 await adapter._fetch_response("", image, ModelSettings())
             fetch.assert_not_awaited()

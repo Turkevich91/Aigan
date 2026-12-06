@@ -109,6 +109,8 @@ class ChatModelRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_pinned_local_model_uses_its_provider_for_agents_and_plain(self):
         selected = "spark:Vendor/Chat-V2"
         self.store.apply(-1001, selected, "auto", 900, catalog=spark_capabilities((selected.removeprefix("spark:"),)))
+        from model_telemetry import normalize_model
+        self.assertEqual(normalize_model(selected), main.SPARK_MODEL)
         provider = Mock()
         provider.plain_completion.return_value = SimpleNamespace(
             choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content="local"))], usage=None)

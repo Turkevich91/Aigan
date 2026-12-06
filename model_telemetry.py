@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+from spark_model_ids import SPARK_MODEL, is_spark_model
 from runtime_model_pricing import CostEstimate, TokenUsage, estimate_token_cost
 from model_routing import (
     AMBIGUITY_LEVELS,
@@ -156,6 +157,8 @@ def normalize_policy_version(value: str | None, default: str = "") -> str:
 
 
 def normalize_model(value: str | None) -> str:
+    if is_spark_model(value):
+        return SPARK_MODEL
     candidate = str(value or "").strip().casefold()
     return candidate if MODEL_RE.fullmatch(candidate) else ""
 
