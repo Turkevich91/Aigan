@@ -45,9 +45,108 @@ class PublicVideoTests(IsolatedAsyncioTestCase):
                     "https://x.yandex.ru./video", "https://rt.com/video", "ftp://example.org/clip", "https://host:2/",
                     "https://u@video.example.org/", "https://video.example.org:999/", "https://example.org\\@other.org",
                     "https://m.youtube.com/v", "https://a.tiktokcdn-eu.com/v", "https://r.googlevideo.com/x",
-                    "https://instagram.com/", "https://video.twimg.com/foo", "https://a.tiktok.com/v", PAGE + "\n"]:
+                    "https://a.tiktok.com/v", PAGE + "\n"]:
             with self.subTest(url=url):
                 self.assertIsNone(acq.normalize_public_video_url(url))
+
+    async def test_structured_publications_and_single_embedded_player(self):
+        for html in (
+            b'<meta property="og:video:secure_url" content="/sample.mp4">',
+            b'<script type="application/ld+json">{"@graph":[{"video":{"@type":"VideoObject",'
+            b'"contentUrl":"/sample.mp4"}}]}</script>',
+            b'<meta name="twitter:player:stream" content="/sample.mp4">',
+        ):
+            with self.subTest(html=html), self.serve({PAGE: response(body=html),
+                    "https://example.org/sample.mp4": response(body=MP4,mime="video/mp4")}):
+                await self.fetch()
+                self.assertEqual(self.path.read_bytes(), MP4)
+                self.path.unlink()
+        host = "https://player.example.org/view"
+        with self.serve({PAGE: response(body=f'<iframe allowfullscreen src="{host}"></iframe>'.encode()),
+                         host: response(body=f'<video src="{MEDIA}">'.encode()), MEDIA: response(body=MP4,mime="video/mp4")}):
+            await self.fetch()
+            self.assertEqual(self.requests[-3:], [PAGE, host, MEDIA])
+
+    async def test_public_webm_and_explicit_platform_player(self):
+        page = "https://instagram.com/test-video"
+        media = "https://video.twimg.com/test.webm"
+        video = bytes.fromhex("1a45dfa3") + bytes(128)
+        with self.serve({page: response(body=f'<video src="{media}"></video>'.encode()),
+                         media: response(body=video,mime="video/webm")}):
+            await self.fetch(page)
+            self.assertEqual(self.path.read_bytes(), video)
+            self.path.unlink()
+        with self.serve({PAGE: response(body=b'<iframe allowfullscreen src="https://www.youtube.com/embed/example"></iframe>')}):
+            with self.assertRaisesRegex(acq.PublicVideoUnavailable, "^platform_player$"):
+                await self.fetch()
+            self.assertEqual(self.requests[-1], PAGE)
+
+    async def test_published_youtube_player_hands_off_only_the_canonical_id(self):
+        video_id = "A1b2C3d4E5F"
+        embed = "https://www.youtube-nocookie.com/embed/" + video_id
+        html = (f'<meta property="og:video" content="https://www.youtube.com/embed/{video_id}">'
+                f'<iframe src="{embed}?rel=0"></iframe>')
+        for page in (html, f'<iframe src="{embed}"></iframe>',
+                     f'<script type="application/ld+json">{{"@type":"VideoObject","embedUrl":"{embed}"}}</script>'):
+            with self.subTest(page=page), self.serve({PAGE: response(body=page.encode())}):
+                self.requests.clear()
+                gate = Mock()
+                with self.assertRaises(acq.EmbeddedYouTubeVideo) as found:
+                    await self.fetch(before_call=gate)
+                self.assertEqual(found.exception.video_id, video_id)
+                self.assertEqual(str(found.exception), "youtube_player")
+                self.assertEqual(self.requests, [PAGE])
+                self.assertEqual(gate.call_count, 2)
+                self.assertFalse(self.path.exists())
+        with self.serve({PAGE: response(body=html.encode())}):
+            with self.assertRaisesRegex(RuntimeError, "revoked"):
+                await self.fetch(before_call=Mock(side_effect=[None, RuntimeError("revoked")]))
+
+    async def test_youtube_handoff_requires_one_explicit_single_video_player(self):
+        embed = "https://www.youtube.com/embed/A1b2C3d4E5F"
+        for html, reason in (
+                (f'<a href="{embed}">Reference</a>', "no_player"),
+                (f'<div hidden><iframe src="{embed}"></iframe></div>', "no_player"),
+                (f'<iframe allowfullscreen src="{embed}?list=collection"></iframe>', "platform_player"),
+                (f'<iframe allowfullscreen src="{embed}/extra"></iframe>', "platform_player"),
+                (f'<meta property="og:video" content="{embed}"><iframe src="{embed[:-1]}0"></iframe>', "ambiguous")):
+            with self.subTest(reason=reason), self.serve({PAGE: response(body=html.encode())}):
+                self.requests.clear()
+                with self.assertRaisesRegex(acq.PublicVideoUnavailable, "^" + reason + "$"):
+                    await self.fetch()
+                self.assertEqual(self.requests, [PAGE])
+                self.assertFalse(self.path.exists())
+
+    async def test_finite_hls_inherits_limits_and_hop_permissions(self):
+        m = "https://example.org/master.m3u8"
+        v = "https://example.org/small.m3u8"
+        one = "https://example.org/seg.ts"
+        ts = bytes([0x47]) + bytes(187)
+        master = (b'#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4,CODECS="mp4a.40.2"\naudio.m3u8\n'
+                  b'#EXT-X-STREAM-INF:BANDWIDTH=12,RESOLUTION=640x360\nlarge.m3u8\n'
+                  b'#EXT-X-STREAM-INF:BANDWIDTH=8,RESOLUTION=320x180\nsmall.m3u8')
+        content = b'#EXTM3U\n#EXTINF:2,\nseg.ts\n#EXT-X-ENDLIST'
+        mime = "application/vnd.apple.mpegurl"
+        authorize = Mock()
+        with self.serve({m: response(body=master,mime=mime), v: response(body=content,mime=mime),
+                         one: response(body=ts,mime="video/mp2t")}):
+            await self.fetch(m, authorize)
+            self.assertEqual(self.path.read_bytes(), ts)
+            self.assertEqual(self.requests, [m, v, one])
+            self.assertEqual(authorize.call_count, 4)
+            self.path.unlink()
+        for body, reason in [
+            (content.replace(b"#EXT-X-ENDLIST", b""), "unsupported"),
+            (content.replace(b"#EXTINF:2", b"#EXTINF:120"), "limits"),
+            (content.replace(b"#EXTINF", b'#EXT-X-KEY:METHOD=AES-128,URI="key"\n#EXTINF'), "denied"),
+            (content.replace(b"seg.ts", b"https://localhost/internal"), "url"),
+        ]:
+            with self.subTest(reason=reason), self.serve({m: response(body=body,mime=mime)}):
+                self.requests.clear()
+                with self.assertRaisesRegex(acq.PublicVideoUnavailable, "^" + reason + "$"):
+                    await self.fetch(m)
+                self.assertEqual(self.requests, [m])
+                self.assertFalse(self.path.exists())
 
     async def test_direct_media_uses_hop_authorization(self):
         check = Mock()

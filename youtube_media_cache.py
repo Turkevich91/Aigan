@@ -124,7 +124,8 @@ class _VideoCache:
         self._publish(audio={**record, "duration_ms": duration_ms})
         return path
 
-    def _speech_ranges(self):
+    def speech_ranges(self) -> list[tuple[int, int, str]]:
+        """Verified independent ASR ranges, including cached portions after a gap."""
         audio = self.state.get("audio")
         duration = audio.get("duration_ms") if isinstance(audio, dict) else None
         entries = []
@@ -149,7 +150,7 @@ class _VideoCache:
         """Return the contiguous independent ASR transcript starting at zero."""
         result = []
         cursor = 0
-        for row in self._speech_ranges():
+        for row in self.speech_ranges():
             if row[0] != cursor:
                 break
             result.append(row)
@@ -218,7 +219,7 @@ class _VideoCache:
         if not _integer(max_ms, 1) or not _integer(duration, 1):
             raise ValueError("known audio timeline required")
         cursor = self._prefix(self._public_track(), duration) if prefer_native else 0
-        for start, end, _ in self._speech_ranges():
+        for start, end, _ in self.speech_ranges():
             if start > cursor:
                 return cursor, min(start, cursor + max_ms)
             cursor = max(cursor, end)
@@ -278,7 +279,7 @@ class _VideoCache:
         if boundary == duration:
             return rows, "native"
         cursor = boundary
-        for start, end, text in self._speech_ranges():
+        for start, end, text in self.speech_ranges():
             if end <= cursor:
                 continue
             if start > cursor:
@@ -329,13 +330,13 @@ class _VideoCache:
         return path
 
 
-    def frame_set(self, requested_ms: int, *, kind) -> tuple[tuple[int, Path], ...] | None:
-        if kind not in ("preview", "decoded") or not _integer(requested_ms):
+    def frame_set(self, requested_ms: int | None, *, kind) -> tuple[tuple[int, Path], ...] | None:
+        if kind not in ("preview", "decoded") or (requested_ms is not None and not _integer(requested_ms)):
             raise ValueError("invalid frame request")
         groups = self.state.get("frame_sets", {})
         if not isinstance(groups, dict):
             raise CacheUnavailable("invalid frame set manifest")
-        actual = groups.get(f"{kind}-{requested_ms}")
+        actual = groups.get(f"{kind}-{requested_ms if requested_ms is not None else 'overview'}")
         if actual is None:
             return None
         if (not isinstance(actual, list) or not 1 <= len(actual) <= 5
@@ -349,13 +350,13 @@ class _VideoCache:
             result.append((ms, path))
         return tuple(result)
 
-    def save_frame_set(self, requested_ms: int, actual_ms: tuple[int, ...], *, kind) -> None:
-        if (kind not in ("preview", "decoded") or not _integer(requested_ms)
+    def save_frame_set(self, requested_ms: int | None, actual_ms: tuple[int, ...], *, kind) -> None:
+        if (kind not in ("preview", "decoded") or (requested_ms is not None and not _integer(requested_ms))
                 or not 1 <= len(actual_ms) <= 5 or not all(_integer(ms) for ms in actual_ms)
                 or tuple(actual_ms) != tuple(sorted(set(actual_ms)))
                 or any(self.frame(ms, kind=kind) is None for ms in actual_ms)):
             raise ValueError("invalid or incomplete frame set")
-        self._publish(frame_sets={**self.state.get("frame_sets", {}), f"{kind}-{requested_ms}": list(actual_ms)})
+        self._publish(frame_sets={**self.state.get("frame_sets", {}), f"{kind}-{requested_ms if requested_ms is not None else 'overview'}": list(actual_ms)})
 
 
 def _entry_directory(root, chat_id, video_id):
@@ -425,7 +426,7 @@ def cached_caption_window(root, chat_id, video_id, window_ms, *, speech=False):
         if speech:
             # ASR has no per-word timings. Boundary-crossing chunks cannot locate
             # words inside the interval; whole chunks inside it remain useful.
-            return [(a, b, text or "[no speech recognized]") for a, b, text in cache._speech_ranges()
+            return [(a, b, text or "[no speech recognized]") for a, b, text in cache.speech_ranges()
                     if left <= a and b <= right]
         track = cache._public_track()
         if track:

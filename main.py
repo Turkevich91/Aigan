@@ -148,11 +148,13 @@ from telegram_video import (
 )
 from youtube_media_request import (
     SOURCE_FORMAT, SOURCE_INSTRUCTIONS, confirmed_audio_source, explicit_time_range,
-    parse_youtube_media_request, youtube_video_id,
+    YoutubeMediaRequest, parse_youtube_media_request, youtube_video_id,
 )
 from youtube_media_delivery import deliver_youtube_media
+from youtube_av_overview import youtube_overview_content, YouTubeOverviewUnavailable
+import linked_video_intent
 from tiktok_acquisition import TIKTOK_MAX_BYTES, TikTokUnavailable, fetch_tiktok_video, normalize_tiktok_video_url
-from public_video_acquisition import PublicVideoUnavailable, fetch_public_video, normalize_public_video_url
+from public_video_acquisition import EmbeddedYouTubeVideo, PublicVideoUnavailable, fetch_public_video, is_direct_video_url, normalize_public_video_url
 from runtime_model_pricing import PRICE_SNAPSHOT_VERSION, token_price_for_model
 from model_routing import (
     MODEL_POLICY_ROUTER_SYSTEM_PROMPT,
@@ -14686,18 +14688,6 @@ class LinkedClip:
             raise VideoUnavailable("Аналіз TikTok недоступний у цьому чаті.")
 
 
-VIDEO_REFERENCE_RE = re.compile(
-    r"\b(?:mp4|vid[eé]os?|clips?|footage|(?:відео|видео)(?:запис\w*|файл\w*|ролик\w*)?|"
-    r"ролик\w*|ролік\w*|кліп\w*|клип\w*|кадр\w*)\b", re.IGNORECASE)
-VIDEO_SUMMARY_ACTION_PATTERN = (
-    r"перекажи|підсумуй|резюмуй|транскрибуй|зроби\s+(?:(?:короткий|стислий)\s+)?(?:конспект|переказ|виклад)|"
-    r"зроби\s+(?:транскрипцію|розшифровку)")
-VIDEO_REQUEST_RE = re.compile(
-    rf"\b(?:{PAYLOAD_ACTION_PATTERN}|{VIDEO_SUMMARY_ACTION_PATTERN}|watch|look|read|listen|tell|transcrib\w*|"
-    r"подивись|подивися|посмотри|глянь|переглянь|розбери|разбери|прочитай|"
-    r"розшифруй|расшифруй|що|что|як|как|чому|почему|what|how|why)\b", re.IGNORECASE)
-
-
 def authored_urls(text, part):
     urls = extract_current_prompt_urls(text, limit=None)
     entities = (getattr(part, "entities", None) or getattr(part, "caption_entities", None) or ())
@@ -14705,7 +14695,7 @@ def authored_urls(text, part):
     return list(dict.fromkeys(urls))
 
 
-def single_youtube_request_url(message, prompt):
+def single_requested_link(message, prompt):
     if not message.from_user or message.from_user.is_bot:
         return None
     if is_forwarded_message(message) or is_generated_or_channel_sender(message):
@@ -14717,15 +14707,20 @@ def single_youtube_request_url(message, prompt):
     return urls[0] if len(urls) == 1 else None
 
 
+def has_recording_question(prompt):
+    text = URL_TOKEN_RE.sub(" ", prompt)
+    return any(ch.isalpha() for ch in re.sub(r"@\w+", "", text))
+
+
 def requested_youtube_media(message, prompt):
-    if os.getenv("AIGAN_MEDIA_LIBRARY") and (url := single_youtube_request_url(message, prompt)):
+    if os.getenv("AIGAN_MEDIA_LIBRARY") and (url := single_requested_link(message, prompt)):
         return parse_youtube_media_request(url, URL_TOKEN_RE.sub(" ", prompt))
     return None
 
 
 def requested_youtube_window(message, prompt):
     if ":" in prompt and (bounds := explicit_time_range(URL_TOKEN_RE.sub(" ", prompt))):
-        url = single_youtube_request_url(message, prompt)
+        url = single_requested_link(message, prompt)
         if url and (video_id := youtube_video_id(url)):
             return (video_id, *bounds)
     return None
@@ -14735,38 +14730,12 @@ def requested_video_link(message: Message, prompt: str) -> tuple[str, str] | Non
     """Only consider one link in the addressed request or its direct same-chat reply."""
     if not (CONFIG.public_video_url_enabled or CONFIG.tiktok_video_enabled):
         return None
-    reply = getattr(message, "reply_to_message", None)
-    if reply is None and "://" not in prompt and "www." not in prompt.lower() and not (
-            getattr(message, "entities", None) or getattr(message, "caption_entities", None)):
+    url = single_requested_link(message, prompt)
+    if not url or not has_recording_question(prompt):
         return None
-    if is_forwarded_message(message) or is_generated_or_channel_sender(message):
-        return None
-
-    urls = authored_urls(prompt, message)
-    source_hint = ""
-    if not urls:
-        if getattr(reply, "chat_id", None) != message.chat_id:
-            return None
-        source_hint = message_text(reply)
-        urls = authored_urls(source_hint, reply)
-    if len(urls) != 1:
-        return None
-    question = URL_TOKEN_RE.sub(" ", prompt)
-    if not any(ch.isalpha() for ch in re.sub(r"@\w+", "", question)):
-        return None
-    url = urls[0]
-    if CONFIG.tiktok_video_enabled and (tiktok := normalize_tiktok_video_url(url)):
-        return "tiktok", tiktok
+    if tiktok := normalize_tiktok_video_url(url):
+        return ("tiktok", tiktok) if CONFIG.tiktok_video_enabled else None
     if not CONFIG.public_video_url_enabled:
-        return None
-    # An ordinary article question stays on the text route. A direct file, or an
-    # explicitly referenced video on a page, can be evaluated for clip intent.
-    path = re.split(r"[?#]", url, maxsplit=1)[0]
-    refers_to_action = re.search(rf"\b(?:happen(?:s|ed|ing)?|відбува\w*|происход\w*|{VIDEO_SUMMARY_ACTION_PATTERN})\b", question, re.I)
-    if not (path.casefold().endswith(".mp4") or VIDEO_REFERENCE_RE.search(question)
-            or (refers_to_action and VIDEO_REFERENCE_RE.search(URL_TOKEN_RE.sub(" ", source_hint)))):
-        return None
-    if "?" not in question and not VIDEO_REQUEST_RE.search(question):
         return None
     if public_url := normalize_public_video_url(url):
         return "public_video", public_url
@@ -14865,34 +14834,16 @@ async def handle_prompt(
         await message.reply_text("Занадто довго. Надішли коротшу версію.")
         return
 
-    youtube_job = requested_youtube_media(message, prompt)
-    if youtube_job:
-        key = (message.chat_id, message.message_id)
-        if key in youtube_media_jobs or should_suppress_duplicate_prompt(message, prompt, "before_youtube_media", exact_only=True):
-            return
-        if len(youtube_media_jobs) >= 2:
-            await message.reply_text("Зараз обробляю інші довгі відео. Спробуй трохи пізніше.")
-            return
-        youtube_media_jobs.add(key)
-        try:
-            resolve = CHAT_MODEL_SETTINGS.tools.resolve
-            policy = ChatToolRun(message.chat_id, resolve(message.chat_id), resolve)
-            async def ordinary_reply():
-                await run_admitted_prompt(message, context, prompt, allow_pending_wait, assembled_turn, turn_context_messages)
-
-            track_telegram_turn_task(context, respond_to_youtube_media(message, prompt, youtube_job, policy, key, ordinary_reply))
-        except Exception:
-            youtube_media_jobs.discard(key)
-            await notify_model_settings_unavailable(message)
-        return
+    async def ordinary_reply():
+        await run_admitted_prompt(message, context, prompt, allow_pending_wait, assembled_turn, turn_context_messages)
 
     # Only this admitted, authored request can select the current attachment
     # or direct reply. Never scan history, external replies or passive posts.
     clip = None
-    link = None
-    if (CONFIG.media_frame_extraction_enabled and prompt.strip() and prompt != DEFAULT_CONTEXT_PROMPT
+    can_inspect_clip = (CONFIG.media_frame_extraction_enabled and prompt.strip() and prompt != DEFAULT_CONTEXT_PROMPT
             and message.from_user is not None and not message.from_user.is_bot
-            and (assembled_turn or not (is_forwarded_message(message) or is_generated_or_channel_sender(message)))):
+            and (assembled_turn or not (is_forwarded_message(message) or is_generated_or_channel_sender(message))))
+    if can_inspect_clip:
         for part in (message, *(turn_context_messages or ())):
             if part.chat_id != message.chat_id:
                 continue
@@ -14902,33 +14853,75 @@ async def handle_prompt(
                 clip = visual_media_file_ref_from(reply)
             if clip is not None:
                 break
-        if clip is None:
-            link = requested_video_link(message, prompt)
+
+    youtube_job = requested_youtube_media(message, prompt)
+    probe_youtube = youtube_job is None
+    if probe_youtube and clip is None and os.getenv("AIGAN_MEDIA_LIBRARY") and has_recording_question(prompt):
+        if (url := single_requested_link(message, prompt)) and (video_id := youtube_video_id(url)):
+            if not explicit_time_range(URL_TOKEN_RE.sub(" ", prompt)):
+                youtube_job = YoutubeMediaRequest(video_id, False, None)
+    if youtube_job:
+        key = (message.chat_id, message.message_id)
+        if key in youtube_media_jobs or should_suppress_duplicate_prompt(message, prompt, "before_youtube_media", exact_only=True):
+            return
+        if len(youtube_media_jobs) >= 2:
+            if probe_youtube:
+                await ordinary_reply()
+            else:
+                await message.reply_text("Зараз обробляю інші довгі відео. Спробуй трохи пізніше.")
+            return
+        try:
+            resolve = CHAT_MODEL_SETTINGS.tools.resolve
+            policy = ChatToolRun(message.chat_id, resolve(message.chat_id), resolve)
+        except Exception:
+            await notify_model_settings_unavailable(message)
+            return
+        if probe_youtube and not policy.allows("youtube", before_call=False):
+            await ordinary_reply()
+            return
+        youtube_media_jobs.add(key)
+        track_telegram_turn_task(context, respond_to_youtube_media(message, prompt, youtube_job, policy, key, ordinary_reply))
+        return
+
+    link = requested_video_link(message, prompt) if can_inspect_clip and clip is None else None
     if clip is not None or link:
         job = (message.chat_id, message.message_id)
-        if job in video_jobs:
+        if job in video_jobs or job in youtube_media_jobs:
             return
         if not assembled_turn and should_suppress_duplicate_prompt(
                 message, prompt, "before_video", exact_only=bool(link and has_url(prompt))):
+            return
+        page_candidate = link and link[0] == "public_video" and not is_direct_video_url(link[1])
+        if len(video_jobs) >= 3 and page_candidate:
+            await ordinary_reply()
             return
         if len(video_jobs) >= 3:
             await message.reply_text("Обробляю інші відеозапити. Спробуй трохи пізніше.")
             return
         video_jobs.add(job)
+        source = None
         try:
             if link:
                 tool, url = link
-                settings = video_answer_settings(message.chat_id, tool)
                 resolve = CHAT_MODEL_SETTINGS.tools.resolve
                 source = LinkedClip(tool, url, ChatToolRun(message.chat_id, resolve(message.chat_id), resolve))
                 route = source.route
+                settings = video_answer_settings(message.chat_id, tool)
             else:
                 settings = video_answer_settings(message.chat_id)
                 source = clip[0]
                 route = "telegram_video"
         except Exception:
             video_jobs.discard(job)
+            if page_candidate and source is not None:
+                await ordinary_reply()
+                return
             await notify_model_settings_unavailable(message)
+            return
+
+        if page_candidate and any(key in source.policy.initial.disabled for key in ("web", "public_video")):
+            video_jobs.discard(job)
+            await ordinary_reply()
             return
 
         async def process_clip_request():
@@ -14937,9 +14930,23 @@ async def handle_prompt(
             try:
                 # Clip work owns its own bounded capacity. Neither the dispatch
                 # lock, text-generation lock nor text cooldown belongs to it.
-                if not await respond_to_video_request(message, prompt, source, settings):
+                result = await respond_to_video_request(message, prompt, source, settings)
+                if isinstance(result, tuple):
+                    request, mode = result
+                    video_jobs.discard(job)
+                    if not os.getenv("AIGAN_MEDIA_LIBRARY"):
+                        await message.reply_text("Для вбудованого відео YouTube зараз недоступна медіатека.")
+                        return
+                    if len(youtube_media_jobs) >= 2:
+                        await message.reply_text("Зараз обробляю інші довгі відео. Спробуй трохи пізніше.")
+                        return
+                    youtube_media_jobs.add(job)
+                    await respond_to_youtube_media(message, prompt, request, source.policy, job, ordinary_reply,
+                                                  admitted_mode=mode, origin=source)
+                elif not result:
                     ACTIVE_MODEL_ROUTE_BUCKET.set("pre_route")
-                    await run_admitted_prompt(message, context, prompt, allow_pending_wait, assembled_turn, turn_context_messages)
+                    video_jobs.discard(job)
+                    await ordinary_reply()
             finally:
                 ACTIVE_MODEL_RUN_ID.reset(token)
                 ACTIVE_MODEL_ROUTE_BUCKET.reset(route_token)
@@ -14949,18 +14956,20 @@ async def handle_prompt(
         # any provider/file request. Application shutdown tracks this task.
         track_telegram_turn_task(context, process_clip_request())
         return
-    await run_admitted_prompt(message, context, prompt, allow_pending_wait, assembled_turn, turn_context_messages)
+    await ordinary_reply()
 
 
 youtube_media_jobs: set[tuple[int, int]] = set()
 
 
-async def respond_to_youtube_media(message, prompt, request, policy, job_key, ordinary_reply):
+async def respond_to_youtube_media(message, prompt, request, policy, job_key, ordinary_reply, *, admitted_mode=None, origin=None):
     route = "youtube_media"
     run_token = ACTIVE_MODEL_RUN_ID.set(secrets.token_hex(16))
     route_token = ACTIVE_MODEL_ROUTE_BUCKET.set(route)
 
     def check_allowed():
+        if origin is not None:
+            origin.check_allowed()
         if not policy.allows("youtube", before_call=True):
             raise PermissionError("youtube_disabled")
 
@@ -14973,6 +14982,13 @@ async def respond_to_youtube_media(message, prompt, request, policy, job_key, or
         check_allowed()
         if not CONFIG.media_frame_extraction_enabled:
             raise PermissionError("video_disabled")
+
+    async def caption_only_reply():
+        token = YOUTUBE_CAPTION_READ_ONLY.set(True)
+        try:
+            await ordinary_reply()
+        finally:
+            YOUTUBE_CAPTION_READ_ONLY.reset(token)
 
     async def send_transcript(path, source):
         labels = {
@@ -14991,6 +15007,67 @@ async def respond_to_youtube_media(message, prompt, request, policy, job_key, or
     try:
         check_allowed()
         async with AsyncOpenAI(api_key=CONFIG.openai_api_key, timeout=150, max_retries=0) as client:
+            async def transcribe(stream):
+                check_speech()
+                selected, _ = CHAT_MODEL_SETTINGS.media_selection(message.chat_id, "youtube")
+                model = selected or media_default_model("youtube")
+                if not media_model_allowed("youtube", model):
+                    raise ValueError("unavailable_transcription_model")
+                result = await video_provider_call(client.audio.transcriptions.create(model=model, file=stream),
+                    model=model, effort="", stage_kind="transcription", endpoint="audio_transcriptions", route=route)
+                return result.text
+
+            question = URL_TOKEN_RE.sub(" ", prompt).strip()
+            if request.timestamp_ms is None:
+                mode = admitted_mode
+                probe_failed = False
+                if mode is None:
+                    try:
+                        settings = video_answer_settings(message.chat_id, "video")
+                        async with asyncio.timeout(30):
+                            raw = await video_model_response(client, settings, route, linked_video_intent.YOUTUBE_REQUEST,
+                                question, schema=linked_video_intent.REQUEST_FORMAT, before_call=check_allowed)
+                        mode = linked_video_intent.confirmed_request(raw, question)
+                    except (PermissionError, VideoUnavailable):
+                        raise
+                    except Exception as exc:
+                        LOGGER.warning("YouTube inspection intent unavailable error=%s", type(exc).__name__)
+                        probe_failed = True
+                        mode = "unrelated"
+                else:
+                    settings = video_answer_settings(message.chat_id, "video")
+                check_allowed()
+                if mode != "unrelated":
+                    def check_sources():
+                        check_allowed()
+                        if mode in {"both", "speech"}:
+                            check_speech()
+                        if mode in {"both", "frames"}:
+                            check_visual()
+
+                    check_sources()
+                    presence = activity_presence_for_message(message, action=ChatAction.TYPING)
+                    try:
+                        await presence.start()
+                        async with asyncio.timeout(7200):
+                            content = await youtube_overview_content(request.video_id, question=question,
+                                root=Path(os.environ["AIGAN_MEDIA_LIBRARY"]), chat_id=message.chat_id,
+                                transcribe=transcribe, check_allowed=check_allowed, check_speech=check_speech,
+                                check_visual=check_visual, speech=mode in {"both", "speech"}, visual=mode in {"both", "frames"})
+                            text = await video_model_response(client, settings, route, linked_video_intent.OVERVIEW_ANSWER,
+                                [{"role": "user", "content": content}], before_call=check_sources, max_output_tokens=1500)
+                    finally:
+                        await presence.stop()
+                    check_sources()
+                    await send_reply(message, text, memory_label="Aigan", route=route,
+                                     outbound_provenance=provenance_for_message(message, route))
+                    return
+                if not request.transcript:
+                    youtube_media_jobs.discard(job_key)
+                    ACTIVE_MODEL_ROUTE_BUCKET.set("pre_route")
+                    await (caption_only_reply() if probe_failed else ordinary_reply())
+                    return
+
             source = "native_first"
             if request.transcript:
                 question = URL_TOKEN_RE.sub(" ", prompt).strip()
@@ -15006,23 +15083,10 @@ async def respond_to_youtube_media(message, prompt, request, policy, job_key, or
                 check_allowed()
                 if source == "other":
                     if request.timestamp_ms is None:
-                        token = YOUTUBE_CAPTION_READ_ONLY.set(True)
-                        try:
-                            await ordinary_reply()
-                        finally:
-                            YOUTUBE_CAPTION_READ_ONLY.reset(token)
+                        youtube_media_jobs.discard(job_key)
+                        await caption_only_reply()
                         return
                     request = replace(request, transcript=False)
-
-            async def transcribe(stream):
-                check_speech()
-                selected, _ = CHAT_MODEL_SETTINGS.media_selection(message.chat_id, "youtube")
-                model = selected or media_default_model("youtube")
-                if not media_model_allowed("youtube", model):
-                    raise ValueError("unavailable_transcription_model")
-                result = await video_provider_call(client.audio.transcriptions.create(model=model, file=stream),
-                    model=model, effort="", stage_kind="transcription", endpoint="audio_transcriptions", route=route)
-                return result.text
 
             async def describe(frames):
                 check_visual()
@@ -15067,6 +15131,10 @@ async def respond_to_youtube_media(message, prompt, request, policy, job_key, or
                     send_transcript=send_transcript)
     except PermissionError:
         await message.reply_text("Цей вид аналізу YouTube вимкнено в чаті або на сервері.")
+    except VideoUnavailable as exc:
+        await message.reply_text(str(exc))
+    except YouTubeOverviewUnavailable:
+        await message.reply_text("Не вдалося прочитати запитані дані цього ролика. Можеш надіслати відеофайл.")
     except Exception as exc:
         LOGGER.warning("YouTube media job failed: %s", type(exc).__name__)
         await message.reply_text("Не вдалося завершити запит до відео. Можеш повторити його пізніше.")
@@ -15208,38 +15276,52 @@ async def video_provider_call(call, *, model, effort, stage_kind, endpoint, rout
     return result
 
 
-async def respond_to_video_request(message, prompt, attachment, settings) -> bool:
+async def video_model_response(client, settings, route, instructions, model_input, *, schema=None, before_call=None, max_output_tokens=None):
+    model, effort = settings
+    if before_call is not None:
+        before_call()
+    if is_spark_model(model):
+        result = await video_provider_call(SPARK_MEDIA_VISION.clip_response(
+            instructions, model_input, schema=schema, selection=model, before_call=before_call,
+            **({"max_tokens": max_output_tokens} if max_output_tokens is not None else {})),
+            model=model, effort=effort, stage_kind="router" if schema else "vision",
+            endpoint="chat_completions", route=route)
+        if before_call is not None:
+            before_call()
+        return result.choices[0].message.content.strip()
+    options = {"text": {"format": schema}} if schema else {}
+    result = await video_provider_call(client.responses.create(
+        model=model, instructions=instructions, input=model_input, reasoning={"effort": effort},
+        max_output_tokens=max_output_tokens or (512 if schema else CONFIG.max_output_tokens), store=False, **options),
+        model=model, effort=effort, stage_kind="router" if schema else "vision", endpoint="responses", route=route)
+    if before_call is not None:
+        before_call()
+    text = (result.output_text or "").strip()
+    if not text:
+        raise ValueError("empty_video_response")
+    return text
+
+
+async def respond_to_video_request(message, prompt, attachment, settings) -> bool | tuple[YoutubeMediaRequest, str]:
     model, effort = settings
     linked = isinstance(attachment, LinkedClip)
     tiktok = linked and attachment.tool == "tiktok"
+    public = linked and attachment.tool == "public_video"
     route = attachment.route if linked else "telegram_video"
     telegram_bytes = min(CONFIG.media_frame_max_bytes, TELEGRAM_VIDEO_MAX_BYTES)
     telegram_seconds = min(CONFIG.media_frame_max_duration_seconds, MediaFrameLimits().hard_max_duration_seconds)
     try:
-        async with asyncio.timeout(110), AsyncOpenAI(
+        async with asyncio.timeout(155 if public else 110), AsyncOpenAI(
             api_key=CONFIG.openai_api_key, timeout=50, max_retries=0,
         ) as client:
             async def respond(instructions, model_input, *, schema=None):
-                if linked:
-                    attachment.check_allowed()
-                if is_spark_model(model):
-                    result = await video_provider_call(SPARK_MEDIA_VISION.clip_response(
-                        instructions, model_input, schema=schema, selection=model,
-                        before_call=attachment.check_allowed if linked else None),
-                        model=model, effort=effort, stage_kind="router" if schema else "vision",
-                        endpoint="chat_completions", route=route)
-                    return result.choices[0].message.content.strip()
-                options = {"text": {"format": schema}} if schema else {}
-                result = await video_provider_call(client.responses.create(
-                    model=model, instructions=instructions, input=model_input, reasoning={"effort": effort},
-                    max_output_tokens=512 if schema else CONFIG.max_output_tokens, store=False, **options),
-                    model=model, effort=effort, stage_kind="router" if schema else "vision", endpoint="responses", route=route)
-                text = (result.output_text or "").strip()
-                if not text:
-                    raise ValueError("empty_video_response")
-                return text
+                return await video_model_response(client, settings, route, instructions, model_input,
+                    schema=schema, before_call=attachment.check_allowed if linked else None)
 
             async def answer(content, *, combined_evidence):
+                if public:
+                    return await video_model_response(client, settings, route, linked_video_intent.OVERVIEW_ANSWER,
+                        [{"role": "user", "content": content}], max_output_tokens=1500, before_call=attachment.check_allowed)
                 instructions = TIKTOK_ANSWER_INSTRUCTIONS if tiktok and combined_evidence else VIDEO_ANSWER_INSTRUCTIONS
                 return await respond(instructions, [{"role": "user", "content": content}])
 
@@ -15257,8 +15339,22 @@ async def respond_to_video_request(message, prompt, attachment, settings) -> boo
                 raw = await respond(instructions, question, schema=SPEECH_SCOPE_FORMAT)
                 return confirmed_speech_scope(raw, question)
 
-            instructions = TIKTOK_INTENT_INSTRUCTIONS if tiktok else VIDEO_INTENT_INSTRUCTIONS
-            decision = json.loads(await respond(instructions, question, schema=VIDEO_INTENT_FORMAT["format"])).get("inspect")
+            if public:
+                question = URL_TOKEN_RE.sub(" ", prompt).strip()
+                try:
+                    raw = await respond(linked_video_intent.PUBLIC_REQUEST, question, schema=linked_video_intent.REQUEST_FORMAT)
+                    decision = linked_video_intent.confirmed_request(raw, question)
+                except (PermissionError, VideoUnavailable):
+                    raise
+                except Exception as exc:
+                    attachment.check_allowed()
+                    if is_direct_video_url(attachment.url):
+                        raise
+                    LOGGER.warning("Public page inspection intent unavailable error=%s", type(exc).__name__)
+                    return False
+            else:
+                instructions = TIKTOK_INTENT_INSTRUCTIONS if tiktok else VIDEO_INTENT_INSTRUCTIONS
+                decision = json.loads(await respond(instructions, question, schema=VIDEO_INTENT_FORMAT["format"])).get("inspect")
             if linked:
                 attachment.check_allowed()
             if decision == "unrelated":
@@ -15273,7 +15369,7 @@ async def respond_to_video_request(message, prompt, attachment, settings) -> boo
                 options = dict(request=question, mode=decision,
                     adapter=runtime_media_frame_adapter(), max_bytes=telegram_bytes, max_duration=telegram_seconds,
                     ffmpeg=CONFIG.media_frame_ffmpeg_path, answer=answer, transcribe=transcribe)
-                if is_spark_model(model):
+                if is_spark_model(model) and not public:
                     options["speech_scope"] = speech_scope
                 if linked:
                     attachment.check_allowed()
@@ -15303,6 +15399,9 @@ async def respond_to_video_request(message, prompt, attachment, settings) -> boo
                 await presence.stop()
             if linked:
                 attachment.check_allowed()
+    except EmbeddedYouTubeVideo as exc:
+        # The caller hands this request to the separate long-job pool after leaving the clip timeout.
+        return YoutubeMediaRequest(exc.video_id, False, None), decision
     except VideoUnavailable as exc:
         response = str(exc)
     except TikTokUnavailable:
@@ -15314,6 +15413,8 @@ async def respond_to_video_request(message, prompt, attachment, settings) -> boo
                   "gone": "Цей ролик або сторінку видалено.",
                   "denied": "Сайт обмежив доступ до відео.",
                   "no_player": "На цій сторінці не знайшов доступного відеоплеєра.",
+                  "platform_player": "На сторінці вбудований зовнішній плеєр. Надішли пряме посилання на сам ролик.",
+                  "unsupported": "Не вдалося прочитати відео в тому форматі, який надає сторінка.",
                   "ambiguous": "На сторінці кілька відео. Надішли посилання на потрібний ролик.",
                   "incomplete": "Сайт передав порожній або неповний файл.",
                   "limits": "Сторінка або ролик перевищує ліміт аналізу."}.get(str(exc), "Не вдалося прочитати відео за посиланням.")

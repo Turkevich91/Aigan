@@ -77,6 +77,12 @@ class PreviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.fetch(9000000), frames)
         self.assertEqual(len(self.requests), 1)
 
+    async def test_overview_previews_share_one_metadata_lookup(self):
+        frames = await self.fetch(None)
+        self.assertEqual([f.timestamp_ms for f in frames], [850000, 3400000, 6810000, 9360000])
+        self.assertEqual(sum("watch?" in url for url in self.requests), 1)
+        self.assertTrue(all(f.origin_label == "YouTube preview" for f in frames))
+
     async def test_first_and_last_partial_sheets_and_uncovered_time(self):
         self.assertEqual([f.timestamp_ms for f in await self.fetch(0)], [0, 10000, 20000])
         self.sheets["M113.jpg"] = sheet(rows=2)
@@ -177,10 +183,16 @@ class DecodedFrameTests(unittest.IsolatedAsyncioTestCase):
             for frame in result:
                 with Image.open(frame.path) as img:
                     self.assertEqual(img.size, (320, 180))
+            reads.clear()
+            overview = await module.youtube_frames(VIDEO, None, cache)
+            self.assertEqual([f.timestamp_ms for f in overview], [2000, 8000, 16000, 22000])
+            self.assertEqual([r for r in reads if r[0] == 0], [(0, 262143)])
+            self.assertEqual(len(reads), 5)
             self.assertFalse(list(cache.directory.glob(".video-job-*")))
         with open_video(self.root, 5, VIDEO) as cache, patch.object(module, "_section_frames", side_effect=AssertionError), \
                 patch.object(module, "_read", side_effect=AssertionError):
             self.assertEqual(await module.youtube_frames(VIDEO, 16000, cache), result)
+            self.assertEqual(await module.youtube_frames(VIDEO, None, cache), overview)
 
     async def test_unavailable_native_media_caches_explicit_preview_set(self):
         with open_video(self.root, 8, VIDEO) as cache:

@@ -121,27 +121,38 @@ def _save_sheet(data, level, indices, cache):
     return paths
 
 
-async def youtube_preview_frames(video_id: str, timestamp_ms: int, cache, *, before_call=None) -> tuple[PreviewFrame, ...]:
-    """Return nearest timed storyboard still and adjacent stills, at most five.
+def _overview_times(duration_ms):
+    # Four tiles fit the local vision adapter's contact sheet.
+    return sorted({min(duration_ms - 1, duration_ms * part // 12) for part in (1, 4, 8, 11)})
+
+
+async def youtube_preview_frames(video_id: str, timestamp_ms: int | None, cache, *, before_call=None) -> tuple[PreviewFrame, ...]:
+    """Return adjacent storyboard stills, or distributed stills for a whole-video request.
 
     The caller holds the video's cache lock until these paths have been consumed.
     """
     if (not isinstance(video_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id) or
-            type(timestamp_ms) is not int or timestamp_ms < 0 or cache.directory.name != video_id):
+            (timestamp_ms is not None and (type(timestamp_ms) is not int or timestamp_ms < 0)) or cache.directory.name != video_id):
         raise YouTubePreviewUnavailable("invalid video or time")
     try:
         async with asyncio.timeout(35):
             page = await _read(f"https://www.youtube.com/watch?v={video_id}", "text/html", 4_000_000, before_call)
             duration, query, level = await asyncio.to_thread(_storyboard, page, video_id)
-            if timestamp_ms > duration:
-                raise YouTubePreviewUnavailable("timestamp outside video")
+            if timestamp_ms is None and duration > MAX_DURATION_MS:
+                raise YouTubePreviewUnavailable("duration exceeds overview limit")
             last = min(level.count - 1, (duration - 1) // level.interval_ms)
-            if timestamp_ms - last * level.interval_ms > level.interval_ms:
+            times = _overview_times(duration) if timestamp_ms is None else [timestamp_ms]
+            if times[-1] > duration:
+                raise YouTubePreviewUnavailable("timestamp outside video")
+            if times[-1] - last * level.interval_ms > level.interval_ms:
                 raise YouTubePreviewUnavailable("timestamp outside storyboard")
-            center = min(last, (timestamp_ms + level.interval_ms // 2) // level.interval_ms)
+            indices = sorted({min(last, (t + level.interval_ms // 2) // level.interval_ms) for t in times})
+            if timestamp_ms is not None:
+                center, = indices
+                indices = range(max(0, center - 2), min(last, center + 2) + 1)
             found = {}
             missing = {}
-            for index in range(max(0, center - 2), min(last, center + 2) + 1):
+            for index in indices:
                 path = await _disk(cache.frame, index * level.interval_ms)
                 if path is None:
                     number = index // (level.columns * level.rows)
@@ -283,7 +294,7 @@ async def _section_frames(directory, video_id, timestamp, before_call):
     raw = await _command([sys.executable, str(Path(__file__).resolve()), video_id], timeout=80, directory=directory)
     track = json.loads(raw)
     duration = track["duration"]
-    if timestamp > duration:
+    if timestamp is not None and timestamp > duration:
         raise YouTubePreviewUnavailable("timestamp outside video")
     # Signed URLs can have a provider-imposed not-before time. Wait before
     # sending the first byte-range request, as yt-dlp's native downloader does.
@@ -292,15 +303,28 @@ async def _section_frames(directory, video_id, timestamp, before_call):
         raise _SectionUnavailable()
     await asyncio.sleep(wait)
     end = max(0, duration - 50)
-    targets = sorted({min(end, max(0, timestamp + delta)) for delta in (-4000, -2000, 0, 2000, 4000)})
+    if timestamp is None:
+        groups = [[t] for t in sorted({min(end, t) for t in _overview_times(duration)})]
+    else:
+        groups = [sorted({min(end, max(0, timestamp + delta)) for delta in (-4000, -2000, 0, 2000, 4000)})]
     url = track["url"]
     header, total = await _range(url, 0, 262143, None, before_call)
-    init, spans = _section_index(header, total, duration, targets)
-    # Consecutive indexed fragments can be retrieved with one bounded request.
-    payload, _ = await _range(url, spans[0][0], spans[-1][1], total, before_call)
-    path = directory / "section.mp4"
-    await _disk(path.write_bytes, init + payload)
-    return await _decode_targets(directory, path, targets)
+    ranges = {}
+    for targets in groups:
+        init, spans = _section_index(header, total, duration, targets)
+        ranges.setdefault((spans[0][0], spans[-1][1]), []).extend(targets)
+    # Read individual indexed sections, never the gap between distant overview samples.
+    if sum(last - first + 1 for first, last in ranges) > 16_000_000:
+        raise _SectionUnavailable()
+    frames = {}
+    for i, ((first, last), targets) in enumerate(ranges.items()):
+        payload, _ = await _range(url, first, last, total, before_call)
+        section = directory / str(i)
+        section.mkdir()
+        path = section / "section.mp4"
+        await _disk(path.write_bytes, init + payload)
+        frames.update(await _decode_targets(section, path, targets))
+    return tuple(sorted(frames.items()))
 
 
 def _persist_set(cache, requested_ms, frames, kind):
@@ -319,10 +343,11 @@ def _persist_set(cache, requested_ms, frames, kind):
     return saved
 
 
-async def youtube_frames(video_id: str, timestamp_ms: int, cache, *, before_call=None) -> tuple[PreviewFrame, ...]:
-    """Use original decoded PTS where possible; mark a storyboard fallback explicitly."""
+async def youtube_frames(video_id: str, timestamp_ms: int | None, cache, *, before_call=None) -> tuple[PreviewFrame, ...]:
+    """Inspect one timestamp, or sample across the timeline when no timestamp is requested."""
     if (not isinstance(video_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{11}", video_id)
-            or type(timestamp_ms) is not int or not 0 <= timestamp_ms <= MAX_DURATION_MS or cache.directory.name != video_id):
+            or (timestamp_ms is not None and (type(timestamp_ms) is not int or not 0 <= timestamp_ms <= MAX_DURATION_MS))
+            or cache.directory.name != video_id):
         raise YouTubePreviewUnavailable("invalid video or time")
     if before_call:
         before_call()

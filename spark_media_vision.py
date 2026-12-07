@@ -122,15 +122,15 @@ class SparkMediaVision:
             raise ValueError("incomplete_spark_media")
         return response
 
-    async def _read(self, model, mode, image, question, *, probe=False, instructions="", before_call=None):
+    async def _read(self, model, mode, image, question, *, probe=False, instructions="", before_call=None, max_tokens=480, timeout=45):
         if "<|" in question or "|>" in question:
             raise ValueError("reserved_local_media_text")
         blocks = [{"type": "image_url", "image_url": {"url": image}}]
         if mode == "explicit":
             blocks.append({"type": "text", "text": _IMAGE_POSITION})
         blocks.append({"type": "text", "text": question})
-        return await self._complete(model, mode, instructions, blocks, max_tokens=24 if probe else 480,
-                                    timeout=4 if probe else 45, before_call=before_call)
+        return await self._complete(model, mode, instructions, blocks, max_tokens=24 if probe else max_tokens,
+                                    timeout=4 if probe else timeout, before_call=before_call)
 
     async def _probe(self, model):
         target = str(100_000 + secrets.randbelow(900_000))
@@ -221,7 +221,8 @@ class SparkMediaVision:
         photo = await asyncio.to_thread(_inline_photo, data_url)
         return await self._use(selection, lambda model, mode: self._read(model, mode, photo, _SUMMARY))
 
-    async def clip_response(self, instructions, model_input, *, schema=None, before_call=None, selection=SPARK_MODEL):
+    async def clip_response(self, instructions, model_input, *, schema=None, before_call=None, selection=SPARK_MODEL, max_tokens=480):
+        timeout = 90 if max_tokens > 480 else 45
         if schema is not None:
             text = model_input
         else:
@@ -235,7 +236,7 @@ class SparkMediaVision:
                 response_format={"type": "json_schema", "json_schema": {k: v for k, v in schema.items() if k != "type"}}))
         if len(content) == 1:
             return await self._use(selection, lambda model, mode: self._complete(
-                model, mode, instructions, text, max_tokens=480, timeout=45, before_call=before_call))
+                model, mode, instructions, text, max_tokens=max_tokens, timeout=timeout, before_call=before_call))
         if (len(content) % 2 != 1 or any(a["type"] != "input_text" or b["type"] != "input_image"
                                          for a, b in zip(content[1::2], content[2::2]))):
             raise ValueError("invalid_clip_frames")
@@ -244,4 +245,4 @@ class SparkMediaVision:
         instructions += ("\nThe single image is a contact sheet. Tiles are numbered in chronological order. "
                          "Use each visible tile and its timestamp to answer the user's actual question.")
         return await self._use(selection, lambda model, mode: self._read(
-            model, mode, sheet, text, before_call=before_call, instructions=instructions))
+            model, mode, sheet, text, before_call=before_call, instructions=instructions, max_tokens=max_tokens, timeout=timeout))

@@ -63,7 +63,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(main.requested_video_link(self.message, prompt))
         self.message.reply_to_message = FakeMessage(LINK)
         self.assertEqual(main.requested_video_link(self.message, "What happens?"), ("tiktok", LINK))
-        self.assertIsNone(main.requested_video_link(self.message, "Read https://example.com"))
+        self.assertEqual(main.requested_video_link(self.message, "Read https://example.com"), ("public_video", "https://example.com"))
         self.message.reply_to_message.chat_id = -2
         self.assertIsNone(main.requested_video_link(self.message, "What happens?"))
         self.assertTrue(media_model_allowed("tiktok", SPARK_MODEL))
@@ -74,14 +74,14 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(main.ChatModelSettingsUnavailable):
                 main.video_answer_settings(-2, "tiktok")
 
-    def test_public_video_only_selects_one_explicit_file_or_referenced_player(self):
+    def test_public_candidate_selects_one_link_before_semantic_inspection(self):
         for prompt, expected in (
                 ("Опиши кадри " + PAGE, PAGE), ("What is shown? " + FILE, FILE),
-                ("Summarize the article " + PAGE, None), ("Video games are fun " + PAGE, None),
+                ("Summarize the article " + PAGE, PAGE), ("Video games are fun " + PAGE, PAGE),
                 ("Глянь відео " + PAGE + " " + FILE, None), ("@bot " + FILE, None),
                 ("Глянь відео " + " ".join((FILE, FILE, FILE, PAGE)), None),
                 ("Describe this video https://youtu.be/sample", None),
-                ("Describe this video https://www.instagram.com/reel/sample", None)):
+                ("Describe this video https://www.instagram.com/reel/sample", "https://www.instagram.com/reel/sample")):
             with self.subTest(prompt=prompt):
                 value = main.requested_video_link(self.message, prompt)
                 self.assertEqual(value, ("public_video", expected) if expected else None)
@@ -91,9 +91,9 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(ask=ask):
                 self.assertEqual(main.requested_video_link(self.message, ask), ("public_video", PAGE))
                 self.assertEqual(main.requested_video_link(self.message, ask + " відео " + PAGE), ("public_video", PAGE))
-        self.assertIsNone(main.requested_video_link(self.message, "Summarize the article"))
+        self.assertEqual(main.requested_video_link(self.message, "Summarize the article"), ("public_video", PAGE))
         self.message.reply_to_message = FakeMessage("Previous article " + PAGE)
-        self.assertIsNone(main.requested_video_link(self.message, "Що думаєш?"))
+        self.assertEqual(main.requested_video_link(self.message, "Що думаєш?"), ("public_video", PAGE))
         self.message.reply_to_message.entities = [SimpleNamespace(type=main.MessageEntity.TEXT_LINK, url=FILE)]
         self.assertIsNone(main.requested_video_link(self.message, "Опиши відео"))
         self.message.reply_to_message.text = "Плеєр"
@@ -107,18 +107,196 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.message.forward_from = SimpleNamespace(id=234)
         self.assertIsNone(main.requested_video_link(self.message, "Describe the video " + FILE))
 
-    async def test_passive_group_link_and_private_article_never_call_video_router(self):
+    async def test_passive_group_link_is_silent_and_article_uses_ordinary_route(self):
         with patch.object(main, "remember_message_persistently", new_callable=AsyncMock), \
              patch.object(main, "fetch_public_video", new_callable=AsyncMock) as fetch:
             passive = FakeMessage("Describe the video " + FILE, chat_type="supergroup")
             await main.text_message(SimpleNamespace(effective_message=passive), self.context)
             self.assertFalse(passive.reply_calls)
             self.normal.assert_not_awaited()
+            self.client.responses.create.assert_not_awaited()
+            self.model_outputs('{"visual_evidence":"","speech_evidence":""}')
             self.message.text = "Summarize this article " + PAGE
             await main.text_message(SimpleNamespace(effective_message=self.message), self.context)
+            await asyncio.gather(*main.telegram_turn_tasks)
             self.normal.assert_awaited_once()
+            self.client.responses.create.assert_awaited_once()
+            fetch.assert_not_awaited()
+
+    async def test_article_stays_available_when_generic_media_is_disabled_or_busy(self):
+        self.message.text = "Explain the author's argument " + PAGE
+        chat = self.message.chat_id
+        self.store.tools.set_enabled(chat, "public_video", False, expected_revision=self.store.tools.resolve(chat).revision)
+        with patch.object(main, "fetch_public_video", new_callable=AsyncMock) as fetch:
+            await self.dispatch()
+            self.normal.assert_awaited_once()
+            self.store.tools.set_enabled(chat, "public_video", True, expected_revision=self.store.tools.resolve(chat).revision)
+            with patch.object(main, "video_jobs", {(i, i) for i in range(3)}):
+                await self.dispatch()
+            self.assertEqual(self.normal.await_count, 2)
             self.client.responses.create.assert_not_awaited()
             fetch.assert_not_awaited()
+
+    async def test_semantic_public_request_checks_current_evidence_before_fetch(self):
+        self.select("public_video", SPARK_MODEL)
+        self.message.reply_to_message = FakeMessage(PAGE, chat_type="private")
+        self.message.text = "Rely on what your eyes and ears reveal."
+        async def local(instructions, question, *, schema, before_call, selection):
+            self.assertEqual(selection, SPARK_MODEL)
+            self.assertEqual(schema, main.linked_video_intent.REQUEST_FORMAT)
+            self.assertEqual(instructions, main.linked_video_intent.PUBLIC_REQUEST)
+            before_call()
+            return SimpleNamespace(model="local", usage=None, choices=[SimpleNamespace(
+                message=SimpleNamespace(content=json.dumps({"visual_evidence": "your eyes", "speech_evidence": quote})))])
+        async def inspect(path, **options):
+            self.assertEqual(options["mode"], "both")
+            self.assertNotIn("speech_scope", options)
+            return "Combined evidence."
+        with patch.object(main.SPARK_MEDIA_VISION, "clip_response", side_effect=local), \
+             patch.object(main, "fetch_public_video", new_callable=AsyncMock) as fetch, \
+             patch.object(main, "inspect_local_clip", side_effect=inspect):
+            quote = "not in the current question"
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            self.normal.assert_awaited_once()
+            fetch.assert_not_awaited()
+            quote = "your eyes and ears"
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            fetch.assert_awaited_once()
+            self.assertEqual(self.delivery.await_args.args[1], "Combined evidence.")
+            self.client.responses.create.assert_not_awaited()
+
+    async def test_youtube_independent_read_uses_selected_model_and_no_caption_workflow(self):
+        self.select("video", SPARK_MODEL)
+        self.message.text = "Watch and listen for yourself, then explain their decision."
+        self.message.reply_to_message = FakeMessage("https://youtu.be/A1b2C3d4E5F", chat_type="private")
+        self.enterContext(patch.dict(os.environ, {"AIGAN_MEDIA_LIBRARY": "/app/media-library", "YOUTUBE_AUDIO_FALLBACK": "true"}))
+        content = [{"type": "input_text", "text": "synthetic observations"}]
+        async def local(instructions, model_input, *, schema, before_call, selection, max_tokens=None):
+            self.assertEqual(selection, SPARK_MODEL)
+            self.assertEqual(max_tokens, None if schema else 1500)
+            before_call()
+            if schema:
+                self.assertEqual(schema, main.linked_video_intent.REQUEST_FORMAT)
+                self.assertEqual(instructions, main.linked_video_intent.YOUTUBE_REQUEST)
+                text = json.dumps({"visual_evidence": "Watch", "speech_evidence": "listen for yourself"})
+            else:
+                self.assertEqual(instructions, main.linked_video_intent.OVERVIEW_ANSWER)
+                self.assertEqual(model_input[0]["content"], content)
+                text = "They picked the blue door."
+            return SimpleNamespace(model="local", usage=None, choices=[SimpleNamespace(message=SimpleNamespace(content=text))])
+        with patch.object(main.SPARK_MEDIA_VISION, "clip_response", side_effect=local), \
+             patch.object(main, "youtube_overview_content", new_callable=AsyncMock, return_value=content) as overview, \
+             patch.object(main, "deliver_youtube_media", new_callable=AsyncMock) as captions:
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            self.assertEqual(overview.await_args.args[0], "A1b2C3d4E5F")
+            self.assertTrue(overview.await_args.kwargs["speech"] and overview.await_args.kwargs["visual"])
+            self.assertEqual(self.delivery.await_args.args[1], "They picked the blue door.")
+            self.client.responses.create.assert_not_awaited()
+            captions.assert_not_awaited()
+            self.normal.assert_not_awaited()
+
+    async def test_public_youtube_embed_reuses_verdict_and_checks_both_owners(self):
+        self.enterContext(patch.dict(os.environ, {"AIGAN_MEDIA_LIBRARY": "/app/media-library", "YOUTUBE_AUDIO_FALLBACK": "true"}))
+        self.message.text = "Explain what you see and hear " + PAGE
+        chat = self.message.chat_id
+        def toggle(tool, enabled):
+            self.store.tools.set_enabled(chat, tool, enabled, expected_revision=self.store.tools.resolve(chat).revision)
+        async def overview(video_id, **opts):
+            self.assertEqual(video_id, "A1b2C3d4E5F")
+            self.assertTrue(opts["visual"] and opts["speech"])
+            self.assertFalse(main.video_jobs)
+            self.assertEqual(len(main.youtube_media_jobs), 1)
+            opts["check_speech"]()
+            if revoke:
+                toggle("public_video", False)
+                toggle("public_video", True)
+            return [{"type": "input_text", "text": "sampled evidence"}]
+        with patch.object(main, "fetch_public_video", side_effect=main.EmbeddedYouTubeVideo("A1b2C3d4E5F")), \
+             patch.object(main, "youtube_overview_content", side_effect=overview) as prepare:
+            decision = '{"visual_evidence":"what you see","speech_evidence":"hear"}'
+            for disabled, revoke in ((True, False), (False, True), (False, False)):
+                with self.subTest(disabled=disabled, revoke=revoke):
+                    toggle("youtube", not disabled)
+                    self.model_outputs(decision, "Both sources confirm the choice.")
+                    self.client.responses.create.reset_mock()
+                    self.delivery.reset_mock()
+                    prepare.reset_mock()
+                    await self.dispatch()
+                    await asyncio.gather(*main.telegram_turn_tasks)
+                    self.assertFalse(main.youtube_media_jobs or main.video_jobs)
+                    self.assertEqual(prepare.await_count, int(not disabled))
+                    self.assertEqual(self.client.responses.create.await_count, 1 if disabled or revoke else 2)
+                    if disabled or revoke:
+                        self.delivery.assert_not_awaited()
+                        self.assertTrue(self.message.reply_calls)
+                    else:
+                        self.assertEqual(self.delivery.await_args.args[1], "Both sources confirm the choice.")
+            self.normal.assert_not_awaited()
+
+    async def test_page_intent_outage_does_not_break_articles_or_guess_about_known_files(self):
+        self.client.responses.create.side_effect = TimeoutError()
+        with patch.object(main, "fetch_public_video", new_callable=AsyncMock) as fetch:
+            self.message.text = "Who wrote this? " + PAGE
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            self.normal.assert_awaited_once()
+            self.delivery.assert_not_awaited()
+            self.message.text = "Watch carefully " + FILE
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            self.assertEqual(self.normal.await_count, 1)
+            self.assertIn("Не вдалося", self.delivery.await_args.args[1])
+            fetch.assert_not_awaited()
+
+    async def test_youtube_intent_outage_preserves_caption_read_and_document_paths(self):
+        self.enterContext(patch.dict(os.environ, {"AIGAN_MEDIA_LIBRARY": "/app/media-library", "YOUTUBE_AUDIO_FALLBACK": "true"}))
+        self.message.reply_to_message = FakeMessage("https://youtu.be/A1b2C3d4E5F", chat_type="private")
+        async def read(*args):
+            self.assertTrue(main.YOUTUBE_CAPTION_READ_ONLY.get())
+        self.normal.side_effect = read
+        async def model(**kwargs):
+            if kwargs["instructions"] == main.SOURCE_INSTRUCTIONS:
+                return SimpleNamespace(output_text=json.dumps({"source": "native_first", "evidence": "complete transcript"}), status="completed")
+            raise TimeoutError()
+        self.client.responses.create.side_effect = model
+        with patch.object(main, "youtube_overview_content", new_callable=AsyncMock) as overview, \
+             patch.object(main, "deliver_youtube_media", new_callable=AsyncMock) as doc:
+            self.message.text = "Who runs this channel?"
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            self.normal.assert_awaited_once()
+            self.assertFalse(main.YOUTUBE_CAPTION_READ_ONLY.get())
+            doc.assert_not_awaited()
+            self.message.text = "Provide the complete transcript."
+            await self.dispatch()
+            await asyncio.gather(*main.telegram_turn_tasks)
+            doc.assert_awaited_once()
+            self.assertEqual(doc.await_args.kwargs["source"], "native_first")
+            overview.assert_not_awaited()
+            self.assertEqual(self.normal.await_count, 1)
+
+    async def test_youtube_cancel_stops_typing_and_releases_capacity(self):
+        self.enterContext(patch.dict(os.environ, {"AIGAN_MEDIA_LIBRARY": "/app/media-library", "YOUTUBE_AUDIO_FALLBACK": "true"}))
+        self.message.text = "Look and listen " + "https://youtu.be/A1b2C3d4E5F"
+        self.model_outputs('{"visual_evidence":"Look","speech_evidence":"listen"}')
+        started = asyncio.Event()
+        async def wait(*args, **kwargs):
+            started.set()
+            await asyncio.Future()
+        with patch.object(main, "youtube_overview_content", side_effect=wait):
+            await self.dispatch()
+            await asyncio.wait_for(started.wait(), 2)
+            task, = main.telegram_turn_tasks
+            self.presence.start.assert_awaited_once()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.presence.stop.assert_awaited_once()
+            self.assertFalse(main.youtube_media_jobs)
+            self.delivery.assert_not_awaited()
 
     async def test_rollout_off_restores_text_route_without_acquisition_or_media_model_calls(self):
         with patch.dict(os.environ):
@@ -143,7 +321,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def test_public_404_does_not_generate_an_answer_and_the_text_lane_remains_free(self):
         self.message.reply_to_message = FakeMessage(FILE)
         self.message.text = "Опиши ключові моменти відео і логотип у кадрі"
-        self.model_outputs('{"inspect":"frames"}')
+        self.model_outputs('{"visual_evidence":"логотип у кадрі","speech_evidence":""}')
         started, finish = asyncio.Event(), asyncio.Event()
         async def fetch(url, destination, *, max_bytes, max_duration, before_call):
             self.assertEqual(url, FILE)
@@ -177,7 +355,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(main.video_jobs)
 
     async def test_public_video_needs_both_permissions_and_rechecks_before_delivery(self):
-        self.message.text = "Опиши відео " + PAGE
+        self.message.text = "Опиши відео " + FILE
         def set_tool(key, enabled):
             chat = self.message.chat_id
             self.store.tools.set_enabled(chat, key, enabled, expected_revision=self.store.tools.resolve(chat).revision)
@@ -191,7 +369,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("вимкнено", self.delivery.await_args.args[1])
                 self.normal.assert_not_awaited()
                 set_tool(key, True)
-            self.model_outputs('{"inspect":"frames"}')
+            self.model_outputs('{"visual_evidence":"Опиши відео","speech_evidence":""}')
             async def inspect(_source, **options):
                 self.assertEqual("public_video_clip", options["source_family"])
                 set_tool("web", False)
@@ -210,7 +388,7 @@ class TikTokRoutingTests(unittest.IsolatedAsyncioTestCase):
             chat = self.message.chat_id
             revision = self.store.tools.resolve(chat).revision
             self.store.tools.set_enabled(chat, "public_video", False, expected_revision=revision)
-            return SimpleNamespace(output_text='{"inspect":"unrelated"}', status="completed")
+            return SimpleNamespace(output_text='{"visual_evidence":"","speech_evidence":""}', status="completed")
         self.client.responses.create.side_effect = decide
         with patch.object(main, "fetch_public_video", new_callable=AsyncMock) as fetch:
             await self.dispatch()
