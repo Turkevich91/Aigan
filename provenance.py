@@ -124,9 +124,26 @@ def _size_bucket(size: int) -> str:
     return "large"
 
 
+PUBLIC_TEXT_TOOLS = frozenset({"search_web", "fetch_url", "get_youtube_transcript"})
+
+
+def public_tool_text_blocks(output: Any) -> Iterable[str]:
+    """Read SDK/MCP text blocks without serializing other content, such as image bytes."""
+    for block in output if isinstance(output, (list, tuple)) else (output,):
+        if isinstance(block, str):
+            yield block
+        elif _raw_value(block, "type") == "text":
+            text = _raw_value(block, "text")
+            if isinstance(text, str):
+                yield text
+
+
 def tool_result_text_for_observation(tool_kind: str, output: Any) -> str:
     """Never stringify retained pixels for hooks, failure classification or provenance."""
-    if canonical_tool_kind(tool_kind) == "inspect_chat_image" and isinstance(output, (list, tuple)):
+    kind = canonical_tool_kind(tool_kind)
+    if kind in PUBLIC_TEXT_TOOLS:
+        return "\n".join(public_tool_text_blocks(output))
+    if kind == "inspect_chat_image" and isinstance(output, (list, tuple)):
         return "Retained image inspected; multimodal payload omitted."
     return "" if output is None else str(output)
 

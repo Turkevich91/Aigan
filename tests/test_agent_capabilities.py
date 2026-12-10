@@ -136,10 +136,10 @@ class AgentCapabilityTests(unittest.TestCase):
         with patch.object(main, "CONFIG", replace(self.config, primary_capability_recovery_enabled=False)):
             self.assertIsNone(main.primary_capabilities_for_message(message, message.text))
 
-    def run_host(self, route, message, agent, outcome=None, pipeline_error=None):
+    def run_host(self, route, message, agent, outcome=None, pipeline_error=None, *, classification=None):
         policy = main.ImageRoutePolicy(route=route, response_text="old classifier refusal",
                                        guard_unconfirmed_delivery=True, suppress_lazy_image_summary=True)
-        classification = main.RequestClassification(route, image_policy=policy)
+        classification = classification or main.RequestClassification(route, image_policy=policy)
         stats = main.MemoryContextCompilationStats(duplicate_items=0, budget_dropped_items=0, selected_item_ids=frozenset())
         patches = {
             "maybe_resolve_reminder_context_response": AsyncMock(return_value=False),
@@ -201,6 +201,20 @@ class AgentCapabilityTests(unittest.TestCase):
         self.assertEqual(1, len(message.reply_calls))
         self.assertNotIn("Спробуй ще раз", message.reply_calls[0]["text"])
         self.assertIn("Не можу підтвердити", message.reply_calls[0]["text"])
+
+    def test_conversation_budget_supplies_one_reply_for_normal_and_translation_routes(self):
+        message = self.message("Explain the synthetic sample", reply_id=None)
+        for route in ("normal", "translate_reference"):
+            with self.subTest(route=route), patch.object(
+                main, "run_conversation_reply", wraps=main.run_conversation_reply
+            ) as budget:
+                agent = AsyncMock(return_value="Synthetic response.")
+                calls = self.run_host(route, message, agent, classification=main.RequestClassification(route))
+                budget.assert_awaited_once()
+                agent.assert_awaited_once()
+                calls["send_reply"].assert_awaited_once()
+                self.assertEqual("Synthetic response.", calls["send_reply"].await_args.args[1])
+                self.assertEqual([], message.reply_calls)
 
     def test_enabled_capabilities_do_not_admit_ordinary_group_chatter(self):
         message = self.message("A pleasant afternoon", reply_id=None)
